@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  quality:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - macos-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install additional Linux shells
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes zsh fish
+
+      - name: Install tools from mise.toml
+        uses: jdx/mise-action@v3
+        with:
+          cache: true
+
+      - name: Formatting
+        run: mise exec -- cargo fmt --all -- --check
+
+      - name: Clippy
+        run: mise exec -- cargo clippy --all-targets --all-features -- -D warnings
+
+      - name: Tests
+        run: mise exec -- cargo test --all
+
+      - name: Generated shell syntax
+        shell: bash
+        run: |
+          set -o pipefail
+          mise exec -- cargo run --quiet -- init bash | bash -n
+          mise exec -- cargo run --quiet -- init zsh | zsh -n
+          if command -v fish >/dev/null 2>&1; then
+            mise exec -- cargo run --quiet -- init fish | fish -n
+          else
+            echo "fish unavailable on this runner; Rust smoke test records the skip"
+          fi
+
+      - name: Whitespace
+        run: git diff --check

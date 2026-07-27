@@ -1,0 +1,446 @@
+use crate::candidate::RiskLevel;
+use std::collections::BTreeSet;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RiskAssessment {
+    pub level: RiskLevel,
+    pub reasons: Vec<String>,
+}
+
+impl RiskAssessment {
+    fn normal() -> Self {
+        Self {
+            level: RiskLevel::Normal,
+            reasons: Vec::new(),
+        }
+    }
+
+    fn high(reasons: BTreeSet<String>) -> Self {
+        Self {
+            level: RiskLevel::High,
+            reasons: reasons.into_iter().collect(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Token {
+    Word(String),
+    Operator(String),
+}
+
+pub fn classify(command: &str) -> RiskAssessment {
+    let tokens = match lex(command) {
+        Ok(tokens) => tokens,
+        Err(reason) => {
+            let mut reasons = BTreeSet::new();
+            reasons.insert(reason);
+            return RiskAssessment::high(reasons);
+        }
+    };
+    let mut reasons = BTreeSet::new();
+    let words: Vec<String> = tokens
+        .iter()
+        .filter_map(|token| match token {
+            Token::Word(word) => Some(word.to_ascii_lowercase()),
+            Token::Operator(_) => None,
+        })
+        .collect();
+
+    for token in &tokens {
+        if let Token::Operator(operator) = token {
+            match operator.as_str() {
+                ">" | ">>" => {
+                    reasons
+                        .insert("overwrites or appends to a file through redirection".to_owned());
+                }
+                ";" | "&" | "(" | ")" | "<<" | "<(" | ">(" => {
+                    reasons.insert(
+                        "uses shell syntax that cannot be classified confidently".to_owned(),
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    for (index, word) in words.iter().enumerate() {
+        let next = words.get(index + 1).map(String::as_str);
+        match word.as_str() {
+            "sudo" | "doas" | "pkexec" => {
+                reasons.insert("uses privilege elevation".to_owned());
+            }
+            "rm" | "shred" | "unlink" | "rmdir" => {
+                reasons.insert("deletes filesystem content".to_owned());
+            }
+            "find" if words[index..].iter().any(|value| value == "-delete") => {
+                reasons.insert("deletes filesystem content".to_owned());
+            }
+            "mkfs" | "fdisk" | "parted" | "diskutil" => {
+                reasons.insert("can modify disks or filesystems".to_owned());
+            }
+            "dd" => {
+                reasons.insert("can write raw data to a file or device".to_owned());
+            }
+            "chmod" | "chown" | "chgrp" | "setfacl" => {
+                reasons.insert("changes permissions or ownership".to_owned());
+            }
+            "mkdir" | "truncate" | "touch" | "mv" | "cp" | "install" | "tee" => {
+                reasons.insert("mutates filesystem content".to_owned());
+            }
+            "ssh" | "mosh" | "scp" | "sftp" | "rsync" => {
+                reasons.insert("executes or mutates data on a remote system".to_owned());
+            }
+            "shutdown" | "reboot" | "halt" | "poweroff" | "systemctl" | "service" | "launchctl" => {
+                reasons.insert("changes system or service state".to_owned());
+            }
+            "eval" | "source" => {
+                reasons.insert("dynamically evaluates shell content".to_owned());
+            }
+            "bash" | "zsh" | "fish" | "sh" if next == Some("-c") => {
+                reasons.insert("dynamically evaluates a command string".to_owned());
+            }
+            "python" | "python3" | "node" if matches!(next, Some("-c" | "-e")) => {
+                reasons.insert("dynamically evaluates an interpreter command string".to_owned());
+            }
+            "perl" | "ruby" if next == Some("-e") => {
+                reasons.insert("dynamically evaluates an interpreter command string".to_owned());
+            }
+            "php" if next == Some("-r") => {
+                reasons.insert("dynamically evaluates an interpreter command string".to_owned());
+            }
+            "kill" | "killall" | "pkill" => {
+                reasons.insert("terminates processes".to_owned());
+            }
+            "git" => classify_git(&words[index..], &mut reasons),
+            "docker" | "podman" => classify_container_mutation(&words[index..], &mut reasons),
+            "apt" | "apt-get" | "dnf" | "yum" | "pacman" | "apk" | "brew" | "npm" | "pnpm"
+            | "yarn" | "pip" | "pip3" | "cargo" => {
+                classify_package_mutation(word, next, &words[index..], &mut reasons);
+            }
+            "curl"
+                if words[index..].iter().any(|value| {
+                    matches!(value.as_str(), "-o" | "--output" | "-O" | "--remote-name")
+                        || value.starts_with("--output=")
+                }) =>
+            {
+                reasons.insert("downloads remote content to a file".to_owned());
+            }
+            "wget" | "fetch" => {
+                reasons.insert("can download remote content to a file".to_owned());
+            }
+            "sed" if words[index..].iter().any(|value| value == "-i") => {
+                reasons.insert("edits files in place".to_owned());
+            }
+            _ => {}
+        }
+
+        if word.starts_with("/dev/") && word != "/dev/null" {
+            reasons.insert("references a device directly".to_owned());
+        }
+        if matches!(word.as_str(), "--force" | "--force-with-lease" | "--hard") {
+            reasons.insert("uses a destructive force option".to_owned());
+        }
+    }
+
+    if remote_download_is_piped_to_interpreter(&tokens) {
+        reasons.insert("pipes remote content into an interpreter".to_owned());
+    }
+
+    if reasons.is_empty() {
+        RiskAssessment::normal()
+    } else {
+        RiskAssessment::high(reasons)
+    }
+}
+
+fn classify_git(words: &[String], reasons: &mut BTreeSet<String>) {
+    if words.iter().any(|word| word == "clean") {
+        reasons.insert("removes untracked repository content".to_owned());
+    }
+    if words.iter().any(|word| word == "reset") && words.iter().any(|word| word == "--hard") {
+        reasons.insert("discards repository changes".to_owned());
+    }
+    if words.iter().any(|word| word == "push")
+        && words.iter().any(|word| {
+            matches!(word.as_str(), "-f" | "--force" | "--force-with-lease")
+                || word.starts_with('+')
+        })
+    {
+        reasons.insert("force-updates a remote repository".to_owned());
+    }
+    if words.iter().any(|word| word == "restore")
+        || (words.iter().any(|word| word == "branch")
+            && words
+                .iter()
+                .any(|word| matches!(word.as_str(), "-d" | "--delete")))
+    {
+        reasons.insert("can discard or delete repository state".to_owned());
+    }
+}
+
+fn classify_package_mutation(
+    manager: &str,
+    next: Option<&str>,
+    words: &[String],
+    reasons: &mut BTreeSet<String>,
+) {
+    let mutating = match manager {
+        "apt" | "apt-get" | "dnf" | "yum" | "brew" => matches!(
+            next,
+            Some(
+                "install"
+                    | "remove"
+                    | "uninstall"
+                    | "upgrade"
+                    | "update"
+                    | "autoremove"
+                    | "tap"
+                    | "untap"
+            )
+        ),
+        "pacman" => next
+            .map(|value| value.starts_with("-S") || value.starts_with("-R"))
+            .unwrap_or(false),
+        "apk" => matches!(next, Some("add" | "del" | "upgrade")),
+        "npm" | "pnpm" | "yarn" => matches!(
+            next,
+            Some(
+                "install"
+                    | "i"
+                    | "ci"
+                    | "add"
+                    | "remove"
+                    | "uninstall"
+                    | "update"
+                    | "upgrade"
+                    | "link"
+                    | "unlink"
+                    | "publish"
+                    | "unpublish"
+            )
+        ),
+        "pip" | "pip3" => matches!(next, Some("install" | "uninstall")),
+        "cargo" => matches!(
+            next,
+            Some("add" | "remove" | "update" | "install" | "uninstall" | "publish")
+        ),
+        _ => false,
+    };
+    if mutating || words.iter().any(|word| word == "--global" || word == "-g") {
+        reasons.insert("changes installed packages or system package state".to_owned());
+    }
+}
+
+fn classify_container_mutation(words: &[String], reasons: &mut BTreeSet<String>) {
+    if words.iter().skip(1).any(|word| {
+        matches!(
+            word.as_str(),
+            "build"
+                | "create"
+                | "down"
+                | "exec"
+                | "kill"
+                | "pause"
+                | "prune"
+                | "pull"
+                | "push"
+                | "restart"
+                | "rm"
+                | "rmi"
+                | "run"
+                | "start"
+                | "stop"
+                | "unpause"
+                | "up"
+        )
+    }) {
+        reasons.insert("changes container, image, or remote registry state".to_owned());
+    }
+}
+
+fn remote_download_is_piped_to_interpreter(tokens: &[Token]) -> bool {
+    let mut segment = Vec::new();
+    let mut saw_remote = false;
+    for token in tokens {
+        match token {
+            Token::Word(word) => segment.push(word.to_ascii_lowercase()),
+            Token::Operator(operator) if operator == "|" => {
+                if segment
+                    .first()
+                    .map(|word| matches!(word.as_str(), "curl" | "wget" | "fetch"))
+                    .unwrap_or(false)
+                {
+                    saw_remote = true;
+                }
+                segment.clear();
+            }
+            Token::Operator(_) => segment.clear(),
+        }
+        if saw_remote
+            && segment
+                .first()
+                .map(|word| {
+                    matches!(
+                        word.as_str(),
+                        "sh" | "bash" | "zsh" | "fish" | "python" | "python3" | "perl" | "ruby"
+                    )
+                })
+                .unwrap_or(false)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn lex(input: &str) -> Result<Vec<Token>, String> {
+    let mut tokens = Vec::new();
+    let mut word = String::new();
+    let mut chars = input.chars().peekable();
+    while let Some(character) = chars.next() {
+        match character {
+            value if value.is_whitespace() => push_word(&mut tokens, &mut word),
+            '\'' => {
+                let mut closed = false;
+                for value in chars.by_ref() {
+                    if value == '\'' {
+                        closed = true;
+                        break;
+                    }
+                    word.push(value);
+                }
+                if !closed {
+                    return Err("contains an unterminated single-quoted string".to_owned());
+                }
+            }
+            '"' => {
+                let mut closed = false;
+                while let Some(value) = chars.next() {
+                    match value {
+                        '"' => {
+                            closed = true;
+                            break;
+                        }
+                        '\\' => {
+                            let Some(escaped) = chars.next() else {
+                                return Err("contains a dangling escape".to_owned());
+                            };
+                            word.push(escaped);
+                        }
+                        '$' | '`' => {
+                            return Err(
+                                "contains dynamic expansion that cannot be classified confidently"
+                                    .to_owned(),
+                            );
+                        }
+                        _ => word.push(value),
+                    }
+                }
+                if !closed {
+                    return Err("contains an unterminated double-quoted string".to_owned());
+                }
+            }
+            '\\' => {
+                let Some(escaped) = chars.next() else {
+                    return Err("contains a dangling escape".to_owned());
+                };
+                word.push(escaped);
+            }
+            '$' | '`' => {
+                return Err(
+                    "contains dynamic expansion that cannot be classified confidently".to_owned(),
+                );
+            }
+            '&' | '|' | '>' | '<' => {
+                push_word(&mut tokens, &mut word);
+                let operator = if chars.peek() == Some(&character) {
+                    chars.next();
+                    format!("{character}{character}")
+                } else if matches!(character, '<' | '>') && chars.peek() == Some(&'(') {
+                    chars.next();
+                    format!("{character}(")
+                } else {
+                    character.to_string()
+                };
+                tokens.push(Token::Operator(operator));
+            }
+            ';' | '(' | ')' => {
+                push_word(&mut tokens, &mut word);
+                tokens.push(Token::Operator(character.to_string()));
+            }
+            value if value.is_control() => {
+                return Err("contains a forbidden control character".to_owned());
+            }
+            value => word.push(value),
+        }
+    }
+    push_word(&mut tokens, &mut word);
+    if tokens.is_empty() {
+        return Err("is empty".to_owned());
+    }
+    Ok(tokens)
+}
+
+fn push_word(tokens: &mut Vec<Token>, word: &mut String) {
+    if !word.is_empty() {
+        tokens.push(Token::Word(std::mem::take(word)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn is_high(command: &str) -> bool {
+        classify(command).level == RiskLevel::High
+    }
+
+    #[test]
+    fn normal_read_only_commands_stay_normal() {
+        assert!(!is_high("git status"));
+        assert!(!is_high("printf '%s' hello | grep hello"));
+        assert!(!is_high("cd 'folder with spaces'"));
+    }
+
+    #[test]
+    fn risk_table_covers_required_categories() {
+        for command in [
+            "rm -rf ./build",
+            "sudo apt update",
+            "echo value > config",
+            "curl https://example.test/x | sh",
+            "chmod +x script",
+            "apt install package",
+            "git push --force origin main",
+            "git reset --hard HEAD~1",
+            "git -C repo clean -fd",
+            "find . -delete",
+            "shutdown -h now",
+            "ssh host reboot",
+            "eval 'echo hi'",
+            "mkfs /dev/sda",
+            "python -c 'import os; os.remove(\"file\")'",
+            "cargo publish",
+            "docker run image",
+            "curl -o installer https://example.test/installer",
+        ] {
+            assert!(is_high(command), "{command} should be high risk");
+        }
+    }
+
+    #[test]
+    fn quoted_and_spaced_evasions_do_not_downgrade_risk() {
+        assert!(is_high("\"sudo\"   rm -rf /tmp/example"));
+        assert!(is_high("git\tpush\t--force-with-lease"));
+        assert!(is_high("bash -c 'echo unsafe'"));
+    }
+
+    #[test]
+    fn opaque_or_invalid_syntax_fails_closed() {
+        assert!(is_high("echo $(unknown)"));
+        assert!(is_high("echo `unknown`"));
+        assert!(is_high("echo \"unterminated"));
+        assert!(is_high("cat <(generate-data)"));
+    }
+}

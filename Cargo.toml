@@ -1,0 +1,21 @@
+[package]
+name = "fxxkai"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.97.1"
+description = "A local-first, AI-assisted shell command corrector and generator"
+repository = "https://github.com/NI7I3MN3HS/fxxkai"
+publish = false
+
+[lib]
+name = "fxxkai"
+path = "src/lib.rs"
+
+[[bin]]
+name = "fxxkai"
+path = "src/main.rs"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
