@@ -1,5 +1,7 @@
 # fxxkai
 
+[English](README.md) | [简体中文](README.zh-CN.md)
+
 `fxxkai` is a local-first command-line assistant that corrects a failed shell
 command or turns a natural-language request into a reviewable command. The
 compiled management binary is named `fxxkai`; installing its shell integration
@@ -36,11 +38,16 @@ risk.
 | Candidate | Normal risk | High risk |
 | --- | --- | --- |
 | Unique, qualified local rule | Executes without a prompt | One risk confirmation |
-| AI | One execution confirmation | Normal confirmation plus an explicit high-risk phrase |
+| AI | One execution confirmation | Two separate confirmations; the second is the final high-risk warning |
+
+This is the fixed `0/1/1/2` confirmation matrix (local normal, AI normal,
+local high, AI high).
 
 Candidate selection, when several AI candidates are returned, is separate from
-execution confirmation. Cancellation, invalid model output, unavailable TTY,
-or any error leaves the action channel empty.
+execution confirmation. Every confirmation is a confirm/cancel choice with
+cancel as the default; high-risk confirmation does not ask for a fixed phrase.
+Cancellation, invalid model output, unavailable TTY, or any error leaves the
+action channel empty.
 
 This classification reduces accidental execution; it is not a sandbox or a
 proof that a command is safe.
@@ -129,6 +136,8 @@ fxxkai config show
 fxxkai config set-key
 ```
 
+Remove a stored key with `fxxkai config unset-key`.
+
 API keys are intentionally rejected from normal command-line arguments because
 argv can be retained in shell history and process listings. An environment
 variable is also supported:
@@ -149,6 +158,7 @@ ai_enabled = true
 tmux_capture = false
 max_output_bytes = 16384
 max_output_lines = 200
+language = "auto"
 ```
 
 Set non-secret values with:
@@ -158,6 +168,7 @@ fxxkai config set model your-model
 fxxkai config set base_url https://provider.example/v1
 fxxkai config set structured_output auto
 fxxkai config set ai_enabled false
+fxxkai config set language zh-CN
 ```
 
 Dedicated environment overrides are:
@@ -169,6 +180,28 @@ Dedicated environment overrides are:
 - `FXXKAI_TIMEOUT_SECONDS`
 - `FXXKAI_AI_ENABLED`
 - `FXXKAI_TMUX_CAPTURE`
+- `FXXKAI_LANG`
+
+### Interaction language
+
+`language` accepts exactly `auto`, `zh-CN`, or `en` and defaults to `auto`.
+`FXXKAI_LANG` is the per-invocation override. The effective language is
+resolved in this order:
+
+1. `FXXKAI_LANG`
+2. Config file `language`
+3. `LC_ALL`
+4. `LC_MESSAGES`
+5. `LANG`
+6. English fallback
+
+With `auto`, normalized Chinese locales such as `zh_CN.UTF-8` select
+Simplified Chinese; all other, missing, or unrecognized locales select
+English. Invalid explicit `FXXKAI_LANG` or config values are reported as
+errors instead of silently falling through. `fxxkai config show` reports
+`language`, `effective_language`, and `language_source`, and `fxxkai doctor`
+reports the configured preference, effective language, and source. A language
+changed with `config set` applies on the next invocation.
 
 Secret-bearing configuration must be owner-only (`0600`) on Unix. Plain HTTP
 endpoints are rejected except for loopback development servers. Redirects are
@@ -234,7 +267,8 @@ that requirement centrally.
 
 ## AI and privacy boundaries
 
-The adapter targets OpenAI-compatible Chat Completions. It sends only a
+The adapter targets OpenAI-compatible Chat Completions and uses your own
+provider credential (BYOK). It sends only a
 minimized projection: the active mode, requested intent or failed command,
 exit status, shell/OS, home-redacted working directory, relevant executable
 matches, package manager, and bounded redacted error output.
@@ -243,6 +277,10 @@ It does not send the full environment, complete shell history, arbitrary file
 content, or a directory listing. API keys, authorization-like lines, common
 secret labels, and key-shaped tokens are redacted from diagnostics and model
 context. Logging is off by default.
+
+The model is asked to write candidate explanations and refusal reasons in the
+effective interaction language. Command source text is explicitly kept
+language-neutral and is never translated.
 
 Responses must be strict JSON with this application-owned shape:
 
@@ -274,6 +312,7 @@ Doctor checks:
 - whether the active shell is supported;
 - installed, absent, conflicting, or edited integration state;
 - configuration validity and redacted credential presence;
+- configured preference, effective interaction language, and its source;
 - availability of an enabled optional tmux provider.
 
 ## Development
@@ -300,6 +339,7 @@ skipped.
 - `rules`: deterministic matching, qualification, and ranking
 - `ai`, `json`: provider transport and strict response boundary
 - `candidate`, `risk`, `policy`: centralized execution contracts
+- `i18n`: locale resolution and the English/Simplified Chinese catalog
 - `ui`, `protocol`, `workflow`: rendering, confirmation, and action
   authorization
 - `shell`, `cli`: parent-shell adapters and management commands

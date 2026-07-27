@@ -1,7 +1,10 @@
 use crate::ai::OpenAiCompatibleProvider;
-use crate::config::{self, Config, StructuredOutputMode};
+use crate::config::{self, Config, ConfigError, StructuredOutputMode};
 use crate::context::{CommandContext, InvocationMode, ShellKind};
-use crate::output::{self, OutputRequest};
+use crate::i18n::{
+    best_effort_language, LanguagePreference, Message, ShellChangeLabel, Translator,
+};
+use crate::output::{self, OutputRequest, OutputWarning};
 use crate::protocol::AuthorizedAction;
 use crate::shell::{self, ChangeKind, IntegrationState, ShellEnvironment};
 use crate::ui::TerminalUi;
@@ -54,275 +57,361 @@ impl fmt::Display for CliError {
 
 impl std::error::Error for CliError {}
 
+pub fn translator_for_process() -> Result<Translator, CliError> {
+    let environment = config::dedicated_environment();
+    let fallback = Translator::for_language(best_effort_language(&environment));
+    config::load_language_context()
+        .map(Translator::new)
+        .map_err(|error| CliError::operational(fallback.config_error(&error)))
+}
+
 pub fn run(arguments: Vec<String>) -> Result<CliOutcome, CliError> {
+    let translator = translator_for_process()?;
+    run_with_translator(arguments, translator)
+}
+
+pub fn run_with_translator(
+    arguments: Vec<String>,
+    translator: Translator,
+) -> Result<CliOutcome, CliError> {
     let Some(command) = arguments.first().map(String::as_str) else {
-        print_help();
+        print_help(translator);
         return Ok(CliOutcome::Complete);
     };
     match command {
-        "init" => run_init(&arguments[1..]),
-        "shell" => run_shell(&arguments[1..]),
-        "config" => run_config(&arguments[1..]),
-        "doctor" => run_doctor(&arguments[1..]),
-        "fix" => run_fix(&arguments[1..]),
-        "generate" => run_generate(&arguments[1..]),
+        "init" => run_init(&arguments[1..], translator),
+        "shell" => run_shell(&arguments[1..], translator),
+        "config" => run_config(&arguments[1..], translator),
+        "doctor" => run_doctor(&arguments[1..], translator),
+        "fix" => run_fix(&arguments[1..], translator),
+        "generate" => run_generate(&arguments[1..], translator),
+        "__shell-action-rejected" if arguments.len() == 1 => {
+            eprintln!(
+                "fxxkai: {}",
+                translator.message(Message::ShellActionRejected)
+            );
+            Ok(CliOutcome::Complete)
+        }
         "-h" | "--help" | "help" => {
-            print_help();
+            print_help(translator);
             Ok(CliOutcome::Complete)
         }
         "-V" | "--version" | "version" => {
             println!("fxxkai {VERSION}");
             Ok(CliOutcome::Complete)
         }
-        other => Err(CliError::usage(format!(
-            "unknown command '{other}'; run `fxxkai --help`"
-        ))),
+        other => Err(CliError::usage(
+            translator.message(Message::UnknownCommand(other)),
+        )),
     }
 }
 
-fn run_init(arguments: &[String]) -> Result<CliOutcome, CliError> {
+fn run_init(arguments: &[String], translator: Translator) -> Result<CliOutcome, CliError> {
     if arguments.len() != 1 {
-        return Err(CliError::usage("usage: fxxkai init <bash|zsh|fish>"));
+        return Err(CliError::usage(
+            translator.message(Message::Usage("fxxkai init <bash|zsh|fish>")),
+        ));
     }
-    let shell = ShellKind::parse(&arguments[0]).map_err(CliError::usage)?;
+    let shell = parse_shell(&arguments[0], translator)?;
     print!("{}", shell::integration(shell));
     Ok(CliOutcome::Complete)
 }
 
-fn run_shell(arguments: &[String]) -> Result<CliOutcome, CliError> {
+fn run_shell(arguments: &[String], translator: Translator) -> Result<CliOutcome, CliError> {
     if arguments.len() != 2 {
-        return Err(CliError::usage(
-            "usage: fxxkai shell <install|uninstall> <bash|zsh|fish>",
-        ));
+        return Err(CliError::usage(translator.message(Message::Usage(
+            "fxxkai shell <install|uninstall> <bash|zsh|fish>",
+        ))));
     }
-    let shell = ShellKind::parse(&arguments[1]).map_err(CliError::usage)?;
-    let environment =
-        ShellEnvironment::current().map_err(|error| CliError::operational(error.to_string()))?;
+    let shell = parse_shell(&arguments[1], translator)?;
+    let environment = ShellEnvironment::current()
+        .map_err(|error| CliError::operational(translator.shell_error(&error)))?;
     let change = match arguments[0].as_str() {
         "install" => shell::install(shell, &environment),
         "uninstall" => shell::uninstall(shell, &environment),
         other => {
-            return Err(CliError::usage(format!(
-                "unknown shell action '{other}'; use install or uninstall"
-            )))
+            return Err(CliError::usage(
+                translator.message(Message::UnknownShellAction(other)),
+            ))
         }
     }
-    .map_err(|error| CliError::operational(error.to_string()))?;
+    .map_err(|error| CliError::operational(translator.shell_error(&error)))?;
     let action = match change.kind {
-        ChangeKind::Installed => "installed",
-        ChangeKind::AlreadyInstalled => "already installed",
-        ChangeKind::Uninstalled => "uninstalled",
-        ChangeKind::AlreadyAbsent => "already absent",
+        ChangeKind::Installed => ShellChangeLabel::Installed,
+        ChangeKind::AlreadyInstalled => ShellChangeLabel::AlreadyInstalled,
+        ChangeKind::Uninstalled => ShellChangeLabel::Uninstalled,
+        ChangeKind::AlreadyAbsent => ShellChangeLabel::AlreadyAbsent,
     };
     println!(
-        "{} integration is {action}: {}",
-        shell,
-        change.path.display()
+        "{}",
+        translator.message(Message::ShellChange {
+            shell: shell.as_str(),
+            action,
+            path: &change.path,
+        })
     );
     if let Some(backup) = change.backup {
-        println!("backup: {}", backup.display());
+        println!("{}", translator.message(Message::Backup(&backup)));
     }
     Ok(CliOutcome::Complete)
 }
 
-fn run_config(arguments: &[String]) -> Result<CliOutcome, CliError> {
+fn run_config(arguments: &[String], translator: Translator) -> Result<CliOutcome, CliError> {
     let Some(action) = arguments.first().map(String::as_str) else {
-        return Err(CliError::usage(
-            "usage: fxxkai config <path|show|init|set|set-key|unset-key>",
-        ));
+        return Err(CliError::usage(translator.message(Message::Usage(
+            "fxxkai config <path|show|init|set|set-key|unset-key>",
+        ))));
     };
     match action {
         "path" if arguments.len() == 1 => {
             println!(
                 "{}",
                 config::config_path()
-                    .map_err(|error| CliError::operational(error.to_string()))?
+                    .map_err(|error| { CliError::operational(translator.config_error(&error)) })?
                     .display()
             );
         }
         "show" if arguments.len() == 1 => {
-            let config =
-                Config::load().map_err(|error| CliError::operational(error.to_string()))?;
-            println!("{}", config.redacted_summary());
+            let config = load_config(translator)
+                .map_err(|error| CliError::operational(translator.config_error(&error)))?;
+            println!("{}", translator.config_summary(&config));
         }
         "init" if arguments.len() == 1 => {
-            let path =
-                config::config_path().map_err(|error| CliError::operational(error.to_string()))?;
+            let path = config::config_path()
+                .map_err(|error| CliError::operational(translator.config_error(&error)))?;
             if path.exists() {
-                return Err(CliError::operational(format!(
-                    "{} already exists; refusing to overwrite it",
-                    path.display()
-                )));
+                return Err(CliError::operational(
+                    translator.message(Message::ConfigAlreadyExists(&path)),
+                ));
             }
             let config = Config::defaults(path.clone());
-            config::save(&config).map_err(|error| CliError::operational(error.to_string()))?;
-            println!("created owner-only configuration: {}", path.display());
-            println!("set a key with `fxxkai config set-key` or FXXKAI_API_KEY");
+            config::save(&config)
+                .map_err(|error| CliError::operational(translator.config_error(&error)))?;
+            println!("{}", translator.message(Message::ConfigCreated(&path)));
+            println!("{}", translator.message(Message::ConfigSetKeyHint));
         }
         "set" if arguments.len() == 3 => {
             let key = arguments[1].as_str();
             if matches!(key, "api_key" | "api-key" | "key") {
                 return Err(CliError::usage(
-                    "API keys are not accepted in argv; use `fxxkai config set-key` or FXXKAI_API_KEY",
+                    translator.message(Message::ApiKeyArgvRejected),
                 ));
             }
-            let mut config =
-                Config::load_file().map_err(|error| CliError::operational(error.to_string()))?;
-            set_config_value(&mut config, key, &arguments[2])?;
-            config::save(&config).map_err(|error| CliError::operational(error.to_string()))?;
-            println!("updated {key} in {}", config.path.display());
+            let mut config = Config::load_file()
+                .map_err(|error| CliError::operational(translator.config_error(&error)))?;
+            set_config_value(&mut config, key, &arguments[2], translator)?;
+            config::save(&config)
+                .map_err(|error| CliError::operational(translator.config_error(&error)))?;
+            println!(
+                "{}",
+                translator.message(Message::ConfigUpdated {
+                    key,
+                    path: &config.path,
+                })
+            );
         }
         "set-key" if arguments.len() == 1 => {
-            let mut config =
-                Config::load_file().map_err(|error| CliError::operational(error.to_string()))?;
-            let key = read_secret("API key: ")?;
+            let mut config = Config::load_file()
+                .map_err(|error| CliError::operational(translator.config_error(&error)))?;
+            let key = read_secret(&translator.message(Message::ApiKeyPrompt), translator)?;
             config.api_key = Some(
                 config::SecretString::new(key)
-                    .map_err(|error| CliError::operational(error.to_string()))?,
+                    .map_err(|error| CliError::operational(translator.config_error(&error)))?,
             );
-            config::save(&config).map_err(|error| CliError::operational(error.to_string()))?;
+            config::save(&config)
+                .map_err(|error| CliError::operational(translator.config_error(&error)))?;
             println!(
-                "stored API key in owner-only config: {}",
-                config.path.display()
+                "{}",
+                translator.message(Message::ApiKeyStored(&config.path))
             );
         }
         "unset-key" if arguments.len() == 1 => {
-            let mut config =
-                Config::load_file().map_err(|error| CliError::operational(error.to_string()))?;
+            let mut config = Config::load_file()
+                .map_err(|error| CliError::operational(translator.config_error(&error)))?;
             config.api_key = None;
-            config::save(&config).map_err(|error| CliError::operational(error.to_string()))?;
-            println!("removed the stored API key from {}", config.path.display());
+            config::save(&config)
+                .map_err(|error| CliError::operational(translator.config_error(&error)))?;
+            println!(
+                "{}",
+                translator.message(Message::ApiKeyRemoved(&config.path))
+            );
         }
         _ => {
-            return Err(CliError::usage(
-                "usage: fxxkai config <path|show|init|set <key> <value>|set-key|unset-key>",
-            ))
+            return Err(CliError::usage(translator.message(Message::Usage(
+                "fxxkai config <path|show|init|set <key> <value>|set-key|unset-key>",
+            ))))
         }
     }
     Ok(CliOutcome::Complete)
 }
 
-fn set_config_value(config: &mut Config, key: &str, value: &str) -> Result<(), CliError> {
+fn set_config_value(
+    config: &mut Config,
+    key: &str,
+    value: &str,
+    translator: Translator,
+) -> Result<(), CliError> {
     match key {
         "base_url" => config.base_url = value.to_owned(),
         "model" => config.model = value.to_owned(),
         "structured_output" => {
             config.structured_output = StructuredOutputMode::parse(value)
-                .map_err(|error| CliError::usage(error.to_string()))?
+                .map_err(|error| CliError::usage(translator.config_error(&error)))?
+        }
+        "language" => {
+            config.language = LanguagePreference::parse(value)
+                .map_err(|error| CliError::usage(translator.invalid_language(&error)))?
         }
         "timeout_seconds" => {
-            config.timeout_seconds = value
-                .parse()
-                .map_err(|_| CliError::usage("timeout_seconds must be an integer"))?
+            config.timeout_seconds = value.parse().map_err(|_| {
+                CliError::usage(translator.message(Message::MustBeInteger("timeout_seconds")))
+            })?
         }
         "ai_enabled" => {
-            config.ai_enabled = parse_bool(value, "ai_enabled")?;
+            config.ai_enabled = parse_bool(value, "ai_enabled", translator)?;
         }
         "tmux_capture" => {
-            config.tmux_capture = parse_bool(value, "tmux_capture")?;
+            config.tmux_capture = parse_bool(value, "tmux_capture", translator)?;
         }
         "max_output_bytes" => {
-            config.max_output_bytes = value
-                .parse()
-                .map_err(|_| CliError::usage("max_output_bytes must be an integer"))?
+            config.max_output_bytes = value.parse().map_err(|_| {
+                CliError::usage(translator.message(Message::MustBeInteger("max_output_bytes")))
+            })?
         }
         "max_output_lines" => {
-            config.max_output_lines = value
-                .parse()
-                .map_err(|_| CliError::usage("max_output_lines must be an integer"))?
+            config.max_output_lines = value.parse().map_err(|_| {
+                CliError::usage(translator.message(Message::MustBeInteger("max_output_lines")))
+            })?
         }
         other => {
-            return Err(CliError::usage(format!(
-                "unknown or immutable config key '{other}'"
-            )))
+            return Err(CliError::usage(
+                translator.message(Message::UnknownConfigKey(other)),
+            ))
         }
     }
     Ok(())
 }
 
-fn parse_bool(value: &str, name: &str) -> Result<bool, CliError> {
+fn parse_bool(value: &str, name: &str, translator: Translator) -> Result<bool, CliError> {
     match value {
         "true" => Ok(true),
         "false" => Ok(false),
-        _ => Err(CliError::usage(format!("{name} must be true or false"))),
+        _ => Err(CliError::usage(
+            translator.message(Message::MustBeBoolean(name)),
+        )),
     }
 }
 
-fn run_doctor(arguments: &[String]) -> Result<CliOutcome, CliError> {
+fn run_doctor(arguments: &[String], translator: Translator) -> Result<CliOutcome, CliError> {
     if !arguments.is_empty() {
-        return Err(CliError::usage("usage: fxxkai doctor"));
+        return Err(CliError::usage(
+            translator.message(Message::Usage("fxxkai doctor")),
+        ));
     }
     let mut healthy = true;
     if output::command_on_path("fxxkai") {
-        println!("[OK] fxxkai is available on PATH");
+        println!("{}", translator.message(Message::DoctorPathOk));
     } else {
         healthy = false;
-        println!("[FAIL] fxxkai is not available on PATH; install or link the binary before enabling shell integration");
+        println!("{}", translator.message(Message::DoctorPathFail));
     }
 
     let environment = ShellEnvironment::current();
     match ShellKind::detect() {
         Ok(shell) => {
-            println!("[OK] supported active shell: {shell}");
+            println!(
+                "{}",
+                translator.message(Message::DoctorShellOk(shell.as_str()))
+            );
             match &environment {
                 Ok(environment) => match shell::inspect(shell, environment) {
                     Ok(IntegrationState::Installed) => {
-                        println!("[OK] {shell} integration is installed")
+                        println!(
+                            "{}",
+                            translator.message(Message::DoctorIntegrationInstalled(shell.as_str()))
+                        )
                     }
                     Ok(IntegrationState::Absent) => {
-                        println!("[WARN] {shell} integration is not installed; run `fxxkai shell install {shell}`")
+                        println!(
+                            "{}",
+                            translator.message(Message::DoctorIntegrationAbsent(shell.as_str()))
+                        )
                     }
                     Ok(IntegrationState::ConflictingDefinition) => {
                         healthy = false;
-                        println!(
-                            "[FAIL] an existing `fuck` function or alias conflicts with fxxkai"
-                        )
+                        println!("{}", translator.message(Message::DoctorFunctionConflict))
                     }
                     Ok(IntegrationState::ModifiedManagedContent) => {
                         healthy = false;
-                        println!("[FAIL] managed integration content is modified or malformed")
+                        println!("{}", translator.message(Message::DoctorManagedConflict))
                     }
                     Err(error) => {
                         healthy = false;
-                        println!("[FAIL] cannot inspect shell integration: {error}")
+                        let rendered = translator.shell_error(&error);
+                        println!(
+                            "{}",
+                            translator.message(Message::DoctorInspectFailed(&rendered))
+                        )
                     }
                 },
                 Err(error) => {
                     healthy = false;
-                    println!("[FAIL] cannot locate shell configuration: {error}");
+                    let rendered = translator.shell_error(error);
+                    println!(
+                        "{}",
+                        translator.message(Message::DoctorShellConfigFailed(&rendered))
+                    );
                 }
             }
         }
         Err(error) => {
             healthy = false;
-            println!("[FAIL] {error}");
+            let rendered = translator.detail(&error);
+            println!(
+                "{}",
+                translator.message(Message::DoctorGenericFail(&rendered))
+            );
         }
     }
 
-    match Config::load() {
+    match load_config(translator) {
         Ok(config) => {
-            println!("[OK] configuration is valid: {}", config.path.display());
+            println!(
+                "{}",
+                translator.message(Message::DoctorConfigOk(&config.path))
+            );
+            println!(
+                "{}",
+                translator.message(Message::DoctorLanguage {
+                    configured: config.language,
+                    context: config.language_context,
+                })
+            );
             if !config.ai_enabled {
-                println!("[OK] AI fallback is disabled; only qualified local fixes can run");
+                println!("{}", translator.message(Message::DoctorAiDisabled));
             } else if config.api_key.is_some() {
-                println!("[OK] an API key is configured (value redacted)");
+                println!("{}", translator.message(Message::DoctorApiKeyConfigured));
             } else {
-                println!("[WARN] no API key is configured; deterministic local fixes still work");
+                println!("{}", translator.message(Message::DoctorApiKeyMissing));
             }
             if config.tmux_capture {
                 if output::command_on_path("tmux") {
-                    println!("[OK] optional tmux output provider is available");
+                    println!("{}", translator.message(Message::DoctorTmuxAvailable));
                 } else {
                     healthy = false;
-                    println!("[FAIL] tmux_capture is enabled but tmux is unavailable on PATH");
+                    println!("{}", translator.message(Message::DoctorTmuxUnavailable));
                 }
             } else {
-                println!("[OK] optional tmux output capture is disabled");
+                println!("{}", translator.message(Message::DoctorTmuxDisabled));
             }
         }
         Err(error) => {
             healthy = false;
-            println!("[FAIL] invalid configuration: {error}");
+            let rendered = translator.config_error(&error);
+            println!(
+                "{}",
+                translator.message(Message::DoctorInvalidConfig(&rendered))
+            );
         }
     }
     Ok(if healthy {
@@ -332,12 +421,25 @@ fn run_doctor(arguments: &[String]) -> Result<CliOutcome, CliError> {
     })
 }
 
-fn run_fix(arguments: &[String]) -> Result<CliOutcome, CliError> {
-    let options = FixOptions::parse(arguments)?;
-    let config = Config::load().map_err(|error| CliError::operational(error.to_string()))?;
+fn run_fix(arguments: &[String], translator: Translator) -> Result<CliOutcome, CliError> {
+    let options = FixOptions::parse(arguments, translator)?;
+    let config = load_config(translator)
+        .map_err(|error| CliError::operational(translator.config_error(&error)))?;
     let acquired = output::acquire(&options.output, &config);
     for warning in &acquired.warnings {
-        eprintln!("fxxkai: warning: {warning}");
+        let warning = match warning {
+            OutputWarning::ExplicitFile { path, error } => {
+                translator.message(Message::OutputFileWarning { path, error })
+            }
+            OutputWarning::ExplicitStdin(error) => {
+                translator.message(Message::OutputStdinWarning(error))
+            }
+            OutputWarning::Tmux(error) => {
+                let detail = translator.detail(error);
+                translator.message(Message::TmuxWarning(&detail))
+            }
+        };
+        eprintln!("fxxkai: {}", translator.message(Message::Warning(&warning)));
     }
     let context = CommandContext::collect(
         InvocationMode::FixPrevious,
@@ -348,13 +450,14 @@ fn run_fix(arguments: &[String]) -> Result<CliOutcome, CliError> {
         options.shell,
         options.cwd,
     )
-    .map_err(CliError::operational)?;
-    run_workflow(config, context)
+    .map_err(|error| CliError::operational(translator.detail(&error)))?;
+    run_workflow(config, context, translator)
 }
 
-fn run_generate(arguments: &[String]) -> Result<CliOutcome, CliError> {
-    let options = GenerateOptions::parse(arguments)?;
-    let config = Config::load().map_err(|error| CliError::operational(error.to_string()))?;
+fn run_generate(arguments: &[String], translator: Translator) -> Result<CliOutcome, CliError> {
+    let options = GenerateOptions::parse(arguments, translator)?;
+    let config = load_config(translator)
+        .map_err(|error| CliError::operational(translator.config_error(&error)))?;
     let context = CommandContext::collect(
         InvocationMode::Generate {
             intent: options.intent,
@@ -366,21 +469,31 @@ fn run_generate(arguments: &[String]) -> Result<CliOutcome, CliError> {
         options.shell,
         options.cwd,
     )
-    .map_err(CliError::operational)?;
-    run_workflow(config, context)
+    .map_err(|error| CliError::operational(translator.detail(&error)))?;
+    run_workflow(config, context, translator)
 }
 
-fn run_workflow(config: Config, context: CommandContext) -> Result<CliOutcome, CliError> {
-    let provider = OpenAiCompatibleProvider::new(config);
-    let mut ui = TerminalUi;
-    match Workflow::new(&provider, &mut ui).run(&context) {
+fn run_workflow(
+    config: Config,
+    context: CommandContext,
+    translator: Translator,
+) -> Result<CliOutcome, CliError> {
+    let provider = OpenAiCompatibleProvider::with_language(config, translator.language());
+    let mut ui = TerminalUi::new(translator);
+    match Workflow::with_translator(&provider, &mut ui, translator).run(&context) {
         Ok(action) => Ok(CliOutcome::Action(action)),
         Err(WorkflowError::Cancelled) => Err(CliError {
-            message: WorkflowError::Cancelled.to_string(),
+            message: translator.workflow_error(&WorkflowError::Cancelled),
             exit_code: 130,
         }),
-        Err(error) => Err(CliError::operational(error.to_string())),
+        Err(error) => Err(CliError::operational(translator.workflow_error(&error))),
     }
+}
+
+fn load_config(translator: Translator) -> Result<Config, ConfigError> {
+    let mut config = Config::load()?;
+    config.language_context = translator.context();
+    Ok(config)
 }
 
 struct FixOptions {
@@ -392,7 +505,7 @@ struct FixOptions {
 }
 
 impl FixOptions {
-    fn parse(arguments: &[String]) -> Result<Self, CliError> {
+    fn parse(arguments: &[String], translator: Translator) -> Result<Self, CliError> {
         let mut shell = None;
         let mut command = None;
         let mut exit_code = None;
@@ -404,67 +517,81 @@ impl FixOptions {
             let flag = arguments[index].as_str();
             match flag {
                 "--shell" | "--command" | "--exit-code" | "--output-file" | "--cwd" => {
-                    let value = arguments
-                        .get(index + 1)
-                        .ok_or_else(|| CliError::usage(format!("{flag} requires a value")))?;
+                    let value = arguments.get(index + 1).ok_or_else(|| {
+                        CliError::usage(translator.message(Message::FlagRequiresValue(flag)))
+                    })?;
                     match flag {
                         "--shell" => {
                             set_once(
                                 &mut shell,
-                                ShellKind::parse(value).map_err(CliError::usage)?,
+                                parse_shell(value, translator)?,
                                 flag,
+                                translator,
                             )?;
                         }
-                        "--command" => set_once(&mut command, value.clone(), flag)?,
+                        "--command" => set_once(&mut command, value.clone(), flag, translator)?,
                         "--exit-code" => {
                             let parsed = value.parse::<i32>().map_err(|_| {
-                                CliError::usage("--exit-code must be an integer from 0 to 255")
+                                CliError::usage(translator.message(Message::ExitCodeInteger))
                             })?;
                             if !(0..=255).contains(&parsed) {
                                 return Err(CliError::usage(
-                                    "--exit-code must be an integer from 0 to 255",
+                                    translator.message(Message::ExitCodeInteger),
                                 ));
                             }
-                            set_once(&mut exit_code, parsed, flag)?;
+                            set_once(&mut exit_code, parsed, flag, translator)?;
                         }
-                        "--output-file" => set_once(&mut output_file, PathBuf::from(value), flag)?,
-                        "--cwd" => set_once(&mut cwd, PathBuf::from(value), flag)?,
+                        "--output-file" => {
+                            set_once(&mut output_file, PathBuf::from(value), flag, translator)?
+                        }
+                        "--cwd" => set_once(&mut cwd, PathBuf::from(value), flag, translator)?,
                         _ => unreachable!(),
                     }
                     index += 2;
                 }
                 "--output-stdin" => {
                     if output_stdin {
-                        return Err(CliError::usage("--output-stdin was provided twice"));
+                        return Err(CliError::usage(
+                            translator.message(Message::FlagProvidedTwice("--output-stdin")),
+                        ));
                     }
                     output_stdin = true;
                     index += 1;
                 }
                 "--api-key" | "--api_key" => {
                     return Err(CliError::usage(
-                        "API keys are not accepted in argv; use configuration or FXXKAI_API_KEY",
+                        translator.message(Message::ApiKeyArgvRejected),
                     ))
                 }
-                other => return Err(CliError::usage(format!("unknown fix option '{other}'"))),
+                other => {
+                    return Err(CliError::usage(
+                        translator.message(Message::UnknownFixOption(other)),
+                    ))
+                }
             }
         }
         if output_stdin && output_file.is_some() {
             return Err(CliError::usage(
-                "--output-stdin and --output-file are mutually exclusive",
+                translator.message(Message::OutputInputsExclusive),
             ));
         }
         if let Some(path) = &cwd {
             if !path.is_dir() {
-                return Err(CliError::usage(format!(
-                    "--cwd is not a directory: {}",
-                    path.display()
-                )));
+                return Err(CliError::usage(
+                    translator.message(Message::CwdNotDirectory(path)),
+                ));
             }
         }
         Ok(Self {
-            shell: shell.ok_or_else(|| CliError::usage("missing --shell"))?,
-            command: command.ok_or_else(|| CliError::usage("missing --command"))?,
-            exit_code: exit_code.ok_or_else(|| CliError::usage("missing --exit-code"))?,
+            shell: shell.ok_or_else(|| {
+                CliError::usage(translator.message(Message::MissingFlag("--shell")))
+            })?,
+            command: command.ok_or_else(|| {
+                CliError::usage(translator.message(Message::MissingFlag("--command")))
+            })?,
+            exit_code: exit_code.ok_or_else(|| {
+                CliError::usage(translator.message(Message::MissingFlag("--exit-code")))
+            })?,
             output: OutputRequest {
                 file: output_file,
                 stdin: output_stdin,
@@ -481,101 +608,119 @@ struct GenerateOptions {
 }
 
 impl GenerateOptions {
-    fn parse(arguments: &[String]) -> Result<Self, CliError> {
+    fn parse(arguments: &[String], translator: Translator) -> Result<Self, CliError> {
         let boundary = arguments
             .iter()
             .position(|argument| argument == "--")
             .ok_or_else(|| {
-                CliError::usage(
-                    "usage: fxxkai generate --shell <shell> [--cwd <dir>] -- <intent...>",
-                )
+                CliError::usage(translator.message(Message::Usage(
+                    "fxxkai generate --shell <shell> [--cwd <dir>] -- <intent...>",
+                )))
             })?;
         let options = &arguments[..boundary];
         let intent_parts = &arguments[boundary + 1..];
         if intent_parts.is_empty() {
-            return Err(CliError::usage("natural-language intent is empty"));
+            return Err(CliError::usage(translator.message(Message::IntentEmpty)));
         }
         let mut shell = None;
         let mut cwd = None;
         let mut index = 0;
         while index < options.len() {
             let flag = options[index].as_str();
-            let value = options
-                .get(index + 1)
-                .ok_or_else(|| CliError::usage(format!("{flag} requires a value")))?;
+            let value = options.get(index + 1).ok_or_else(|| {
+                CliError::usage(translator.message(Message::FlagRequiresValue(flag)))
+            })?;
             match flag {
                 "--shell" => set_once(
                     &mut shell,
-                    ShellKind::parse(value).map_err(CliError::usage)?,
+                    parse_shell(value, translator)?,
                     flag,
+                    translator,
                 )?,
-                "--cwd" => set_once(&mut cwd, PathBuf::from(value), flag)?,
+                "--cwd" => set_once(&mut cwd, PathBuf::from(value), flag, translator)?,
                 "--api-key" | "--api_key" => {
                     return Err(CliError::usage(
-                        "API keys are not accepted in argv; use configuration or FXXKAI_API_KEY",
+                        translator.message(Message::ApiKeyArgvRejected),
                     ))
                 }
                 other => {
-                    return Err(CliError::usage(format!(
-                        "unknown generate option '{other}'"
-                    )))
+                    return Err(CliError::usage(
+                        translator.message(Message::UnknownGenerateOption(other)),
+                    ))
                 }
             }
             index += 2;
         }
         if let Some(path) = &cwd {
             if !path.is_dir() {
-                return Err(CliError::usage(format!(
-                    "--cwd is not a directory: {}",
-                    path.display()
-                )));
+                return Err(CliError::usage(
+                    translator.message(Message::CwdNotDirectory(path)),
+                ));
             }
         }
         let intent = intent_parts.join(" ");
         if intent.trim().is_empty() {
-            return Err(CliError::usage("natural-language intent is empty"));
+            return Err(CliError::usage(translator.message(Message::IntentEmpty)));
         }
         Ok(Self {
-            shell: shell.ok_or_else(|| CliError::usage("missing --shell"))?,
+            shell: shell.ok_or_else(|| {
+                CliError::usage(translator.message(Message::MissingFlag("--shell")))
+            })?,
             intent,
             cwd,
         })
     }
 }
 
-fn set_once<T>(slot: &mut Option<T>, value: T, name: &str) -> Result<(), CliError> {
+fn set_once<T>(
+    slot: &mut Option<T>,
+    value: T,
+    name: &str,
+    translator: Translator,
+) -> Result<(), CliError> {
     if slot.replace(value).is_some() {
-        return Err(CliError::usage(format!("{name} was provided twice")));
+        return Err(CliError::usage(
+            translator.message(Message::FlagProvidedTwice(name)),
+        ));
     }
     Ok(())
 }
 
-fn read_secret(prompt: &str) -> Result<String, CliError> {
+fn parse_shell(value: &str, translator: Translator) -> Result<ShellKind, CliError> {
+    ShellKind::parse(value)
+        .map_err(|_| CliError::usage(translator.message(Message::UnsupportedShell(value))))
+}
+
+fn read_secret(prompt: &str, translator: Translator) -> Result<String, CliError> {
     let mut terminal = OpenOptions::new()
         .read(true)
         .write(true)
         .open("/dev/tty")
         .map_err(|_| {
-            CliError::operational(
+            CliError::operational(translator.detail(
                 "set-key requires an interactive controlling terminal; use FXXKAI_API_KEY instead",
-            )
+            ))
         })?;
-    let restore_terminal = terminal
-        .try_clone()
-        .map_err(|error| CliError::operational(format!("cannot access terminal: {error}")))?;
-    let stty_input = terminal
-        .try_clone()
-        .map_err(|error| CliError::operational(format!("cannot access terminal: {error}")))?;
+    let restore_terminal = terminal.try_clone().map_err(|error| {
+        CliError::operational(translator.detail(&format!("cannot access terminal: {error}")))
+    })?;
+    let stty_input = terminal.try_clone().map_err(|error| {
+        CliError::operational(translator.detail(&format!("cannot access terminal: {error}")))
+    })?;
     let disabled = Command::new("stty")
         .arg("-echo")
         .stdin(Stdio::from(stty_input))
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .map_err(|error| CliError::operational(format!("cannot disable terminal echo: {error}")))?;
+        .map_err(|error| {
+            CliError::operational(
+                translator.detail(&format!("cannot disable terminal echo: {error}")),
+            )
+        })?;
     if !disabled.success() {
         return Err(CliError::operational(
-            "cannot disable terminal echo; API key was not read",
+            translator.detail("cannot disable terminal echo; API key was not read"),
         ));
     }
     let mut guard = EchoGuard {
@@ -585,19 +730,23 @@ fn read_secret(prompt: &str) -> Result<String, CliError> {
     terminal
         .write_all(prompt.as_bytes())
         .and_then(|_| terminal.flush())
-        .map_err(|error| CliError::operational(format!("cannot prompt for API key: {error}")))?;
-    let reader_file = terminal
-        .try_clone()
-        .map_err(|error| CliError::operational(format!("cannot read terminal: {error}")))?;
+        .map_err(|error| {
+            CliError::operational(translator.detail(&format!("cannot prompt for API key: {error}")))
+        })?;
+    let reader_file = terminal.try_clone().map_err(|error| {
+        CliError::operational(translator.detail(&format!("cannot read terminal: {error}")))
+    })?;
     let mut reader = BufReader::new(reader_file);
     let mut value = String::new();
-    let bytes = reader
-        .read_line(&mut value)
-        .map_err(|error| CliError::operational(format!("cannot read API key: {error}")))?;
+    let bytes = reader.read_line(&mut value).map_err(|error| {
+        CliError::operational(translator.detail(&format!("cannot read API key: {error}")))
+    })?;
     guard.restore();
     let _ = terminal.write_all(b"\n");
     if bytes == 0 {
-        return Err(CliError::operational("no API key was read"));
+        return Err(CliError::operational(
+            translator.detail("no API key was read"),
+        ));
     }
     while value.ends_with(['\n', '\r']) {
         value.pop();
@@ -633,25 +782,8 @@ impl Drop for EchoGuard {
     }
 }
 
-fn print_help() {
-    println!(
-        "fxxkai {VERSION}
-Local-first, AI-assisted shell command correction and generation.
-
-The installed shell function is `fuck`; the management binary is `fxxkai`.
-
-Usage:
-  fxxkai init <bash|zsh|fish>
-  fxxkai shell <install|uninstall> <bash|zsh|fish>
-  fxxkai config <path|show|init|set|set-key|unset-key>
-  fxxkai doctor
-
-Internal shell interface:
-  fxxkai fix --shell <shell> --exit-code <code> --command <command>
-  fxxkai generate --shell <shell> -- <natural-language intent>
-
-Run `fxxkai init <shell>` to inspect the non-mutating integration."
-    );
+fn print_help(translator: Translator) {
+    println!("{}", translator.help(VERSION));
 }
 
 #[cfg(test)]
@@ -660,13 +792,16 @@ mod tests {
 
     #[test]
     fn generate_preserves_leading_dashes_unicode_and_argument_order() {
-        let options = GenerateOptions::parse(&[
-            "--shell".to_owned(),
-            "bash".to_owned(),
-            "--".to_owned(),
-            "--list".to_owned(),
-            "所有 文件".to_owned(),
-        ])
+        let options = GenerateOptions::parse(
+            &[
+                "--shell".to_owned(),
+                "bash".to_owned(),
+                "--".to_owned(),
+                "--list".to_owned(),
+                "所有 文件".to_owned(),
+            ],
+            Translator::english(),
+        )
         .unwrap();
         assert_eq!(options.intent, "--list 所有 文件");
         assert_eq!(options.shell, ShellKind::Bash);
@@ -674,30 +809,36 @@ mod tests {
 
     #[test]
     fn fix_accepts_a_leading_dash_command_value() {
-        let options = FixOptions::parse(&[
-            "--shell".to_owned(),
-            "zsh".to_owned(),
-            "--exit-code".to_owned(),
-            "127".to_owned(),
-            "--command".to_owned(),
-            "--missing".to_owned(),
-        ])
+        let options = FixOptions::parse(
+            &[
+                "--shell".to_owned(),
+                "zsh".to_owned(),
+                "--exit-code".to_owned(),
+                "127".to_owned(),
+                "--command".to_owned(),
+                "--missing".to_owned(),
+            ],
+            Translator::english(),
+        )
         .unwrap();
         assert_eq!(options.command, "--missing");
     }
 
     #[test]
     fn api_key_is_never_accepted_as_an_argument() {
-        let result = GenerateOptions::parse(&[
-            "--api-key".to_owned(),
-            "secret".to_owned(),
-            "--shell".to_owned(),
-            "bash".to_owned(),
-            "--".to_owned(),
-            "list".to_owned(),
-        ]);
+        let result = GenerateOptions::parse(
+            &[
+                "--api-key".to_owned(),
+                "secret".to_owned(),
+                "--shell".to_owned(),
+                "bash".to_owned(),
+                "--".to_owned(),
+                "list".to_owned(),
+            ],
+            Translator::english(),
+        );
         assert!(result.is_err());
         let mut config = Config::defaults(PathBuf::from("/tmp/config"));
-        assert!(set_config_value(&mut config, "api_key", "secret").is_err());
+        assert!(set_config_value(&mut config, "api_key", "secret", Translator::english()).is_err());
     }
 }

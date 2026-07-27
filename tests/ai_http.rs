@@ -1,6 +1,7 @@
 use fxxkai::ai::{AiError, AiProvider, OpenAiCompatibleProvider};
 use fxxkai::config::{Config, SecretString, StructuredOutputMode};
 use fxxkai::context::{CommandContext, InvocationMode, OsFamily, OutputSource, ShellKind};
+use fxxkai::i18n::Language;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -35,6 +36,15 @@ fn config(base_url: String) -> Config {
 fn model_success() -> String {
     let content =
         r#"{"status":"ok","candidates":[{"command":"ls -la","explanation":"Lists all entries."}]}"#;
+    format!(
+        "{{\"choices\":[{{\"finish_reason\":\"stop\",\"message\":{{\"content\":{},\"refusal\":null}}}}]}}",
+        fxxkai::json::quote(content)
+    )
+}
+
+fn model_success_chinese() -> String {
+    let content =
+        r#"{"status":"ok","candidates":[{"command":"ls -la","explanation":"列出所有条目。"}]}"#;
     format!(
         "{{\"choices\":[{{\"finish_reason\":\"stop\",\"message\":{{\"content\":{},\"refusal\":null}}}}]}}",
         fxxkai::json::quote(content)
@@ -174,4 +184,17 @@ fn timeout_is_reported_without_replaying_the_request() {
     let result = OpenAiCompatibleProvider::new(config).candidates(&context());
     assert!(matches!(result, Err(AiError::Transport(_))));
     assert_eq!(server.join().unwrap().len(), 1);
+}
+
+#[test]
+fn chinese_request_and_response_keep_command_source_unchanged() {
+    let body = model_success_chinese();
+    let (base_url, server) = spawn_server(vec![response(200, "OK", &body, "")], None);
+    let provider = OpenAiCompatibleProvider::with_language(config(base_url), Language::ZhCn);
+    let candidates = provider.candidates(&context()).unwrap();
+    assert_eq!(candidates[0].command, "ls -la");
+    assert_eq!(candidates[0].explanation, "列出所有条目。");
+    let requests = server.join().unwrap();
+    assert!(requests[0].contains("Simplified Chinese (zh-CN)"));
+    assert!(requests[0].contains("never translate or localize any command"));
 }

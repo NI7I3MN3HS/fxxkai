@@ -1,5 +1,6 @@
 use crate::candidate::{deduplicate_and_rank, CandidateSource, CommandCandidate, RiskLevel};
 use crate::context::CommandContext;
+use crate::i18n::{Message, Translator};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -102,6 +103,13 @@ pub const BUILTIN_RULES: &[RuleDefinition] = &[
 ];
 
 pub fn evaluate(context: &CommandContext) -> Vec<CommandCandidate> {
+    evaluate_with_translator(context, Translator::english())
+}
+
+pub fn evaluate_with_translator(
+    context: &CommandContext,
+    translator: Translator,
+) -> Vec<CommandCandidate> {
     let Some(raw_command) = context.previous_command.as_deref() else {
         return Vec::new();
     };
@@ -128,7 +136,7 @@ pub fn evaluate(context: &CommandContext) -> Vec<CommandCandidate> {
             let hint = suggestion.risk_hint.unwrap_or(rule.risk_hint);
             if let Ok(candidate) = CommandCandidate::new(
                 suggestion.command,
-                suggestion.explanation,
+                suggestion.explanation.render(translator),
                 CandidateSource::LocalRule(rule.id.to_owned()),
                 suggestion.confidence.unwrap_or(rule.confidence),
                 rule.priority,
@@ -144,21 +152,71 @@ pub fn evaluate(context: &CommandContext) -> Vec<CommandCandidate> {
 
 struct Suggestion {
     command: String,
-    explanation: String,
+    explanation: RuleExplanation,
     confidence: Option<u16>,
     specificity: u16,
     risk_hint: Option<RiskLevel>,
 }
 
 impl Suggestion {
-    fn new(command: String, explanation: impl Into<String>, specificity: u16) -> Self {
+    fn new(command: String, explanation: RuleExplanation, specificity: u16) -> Self {
         Self {
             command,
-            explanation: explanation.into(),
+            explanation,
             confidence: None,
             specificity,
             risk_hint: None,
         }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum RuleExplanation {
+    ExecutableTypo {
+        executable: String,
+        candidate: String,
+    },
+    GitSubcommand(String),
+    GitUpstream,
+    CdSibling(String),
+    CdCreate,
+    DuplicateToken,
+    PackagePrivilege,
+    ExecutableBit,
+    EmittedSubcommand {
+        executable: String,
+        suggestion: String,
+    },
+    ExactCommand(String),
+}
+
+impl RuleExplanation {
+    fn render(&self, translator: Translator) -> String {
+        let message = match self {
+            Self::ExecutableTypo {
+                executable,
+                candidate,
+            } => Message::RuleExecutableTypo {
+                executable,
+                candidate,
+            },
+            Self::GitSubcommand(suggestion) => Message::RuleGitSubcommand(suggestion),
+            Self::GitUpstream => Message::RuleGitUpstream,
+            Self::CdSibling(sibling) => Message::RuleCdSibling(sibling),
+            Self::CdCreate => Message::RuleCdCreate,
+            Self::DuplicateToken => Message::RuleDuplicateToken,
+            Self::PackagePrivilege => Message::RulePackagePrivilege,
+            Self::ExecutableBit => Message::RuleExecutableBit,
+            Self::EmittedSubcommand {
+                executable,
+                suggestion,
+            } => Message::RuleEmittedSubcommand {
+                executable,
+                suggestion,
+            },
+            Self::ExactCommand(executable) => Message::RuleExactCommand(executable),
+        };
+        translator.message(message)
     }
 }
 
@@ -311,9 +369,10 @@ fn executable_typo(context: &CommandContext, command: &SimpleCommand<'_>) -> Vec
             let command = command.replace(0, &replacement)?;
             Some(Suggestion {
                 command,
-                explanation: format!(
-                    "Replaces unknown executable '{executable}' with the available command '{candidate}'."
-                ),
+                explanation: RuleExplanation::ExecutableTypo {
+                    executable: executable.clone(),
+                    candidate: candidate.clone(),
+                },
                 confidence: Some(if distance == 1 { 970 } else { 920 }),
                 specificity: 30,
                 risk_hint: None,
@@ -344,7 +403,7 @@ fn git_subcommand_typo(context: &CommandContext, command: &SimpleCommand<'_>) ->
         .map(|new_command| {
             vec![Suggestion::new(
                 new_command,
-                format!("Uses Git's emitted subcommand suggestion '{suggested}'."),
+                RuleExplanation::GitSubcommand(suggested),
                 100,
             )]
         })
@@ -379,7 +438,7 @@ fn git_missing_upstream(context: &CommandContext, command: &SimpleCommand<'_>) -
         {
             return vec![Suggestion::new(
                 candidate.to_owned(),
-                "Uses Git's exact recommendation to configure the branch upstream.",
+                RuleExplanation::GitUpstream,
                 120,
             )];
         }
@@ -442,7 +501,7 @@ fn cd_sibling_typo(context: &CommandContext, command: &SimpleCommand<'_>) -> Vec
                 .replace(1, &shell_quote(&display.to_string_lossy()))
                 .map(|new_command| Suggestion {
                     command: new_command,
-                    explanation: format!("Changes into the existing nearby directory '{sibling}'."),
+                    explanation: RuleExplanation::CdSibling(sibling),
                     confidence: Some(if distance == 1 { 980 } else { 930 }),
                     specificity: 80,
                     risk_hint: None,
@@ -474,7 +533,7 @@ fn cd_create_missing(context: &CommandContext, command: &SimpleCommand<'_>) -> V
     let quoted = shell_quote(&command.tokens[1].value);
     vec![Suggestion::new(
         format!("mkdir -p {quoted} && cd {quoted}"),
-        "Creates the missing directory, then changes into it.",
+        RuleExplanation::CdCreate,
         70,
     )]
 }
@@ -488,7 +547,7 @@ fn duplicate_token(command: &SimpleCommand<'_>) -> Vec<Suggestion> {
         .map(|new_command| {
             vec![Suggestion::new(
                 new_command,
-                "Removes an accidentally duplicated command token.",
+                RuleExplanation::DuplicateToken,
                 60,
             )]
         })
@@ -514,7 +573,7 @@ fn package_permission(context: &CommandContext, command: &SimpleCommand<'_>) -> 
     }
     vec![Suggestion::new(
         format!("sudo {}", command.raw),
-        "Retries the package-manager command with elevated privileges.",
+        RuleExplanation::PackagePrivilege,
         90,
     )]
 }
@@ -551,7 +610,7 @@ fn missing_executable_bit(
     }
     vec![Suggestion::new(
         format!("chmod +x {} && {}", shell_quote(executable), command.raw),
-        "Adds the executable bit, then retries the local program.",
+        RuleExplanation::ExecutableBit,
         110,
     )]
 }
@@ -587,7 +646,10 @@ fn exact_output_suggestion(
             if let Some(new_command) = command.replace(1, &shell_quote(&word)) {
                 return vec![Suggestion::new(
                     new_command,
-                    format!("Uses {executable}'s emitted subcommand suggestion '{word}'."),
+                    RuleExplanation::EmittedSubcommand {
+                        executable: executable.to_owned(),
+                        suggestion: word,
+                    },
                     100,
                 )];
             }
@@ -606,7 +668,7 @@ fn exact_output_suggestion(
             if parsed.tokens[0].value == executable {
                 let mut suggestion = Suggestion::new(
                     candidate.to_owned(),
-                    format!("Uses the exact command suggested by {executable}."),
+                    RuleExplanation::ExactCommand(executable.to_owned()),
                     100,
                 );
                 if matches!(executable, "apt" | "apt-get" | "npm") {
@@ -754,6 +816,37 @@ mod tests {
         let candidates = evaluate(&context("gti status", None));
         let candidate = find(&candidates, "executable-typo").unwrap();
         assert_eq!(candidate.command, "git status");
+    }
+
+    #[test]
+    fn localized_explanations_do_not_change_rule_commands_or_ranking() {
+        let context = context("gti status", None);
+        let english = evaluate_with_translator(
+            &context,
+            Translator::for_language(crate::i18n::Language::En),
+        );
+        let chinese = evaluate_with_translator(
+            &context,
+            Translator::for_language(crate::i18n::Language::ZhCn),
+        );
+        assert_eq!(
+            english
+                .iter()
+                .map(|candidate| &candidate.command)
+                .collect::<Vec<_>>(),
+            chinese
+                .iter()
+                .map(|candidate| &candidate.command)
+                .collect::<Vec<_>>()
+        );
+        assert!(find(&english, "executable-typo")
+            .unwrap()
+            .explanation
+            .contains("Replaces"));
+        assert!(find(&chinese, "executable-typo")
+            .unwrap()
+            .explanation
+            .contains("替换"));
     }
 
     #[test]

@@ -1,5 +1,6 @@
 use crate::candidate::CommandCandidate;
-use crate::policy::{Confirmation, HIGH_RISK_PHRASE};
+use crate::i18n::{Message, Translator};
+use crate::policy::Confirmation;
 use std::fmt;
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
@@ -14,22 +15,45 @@ pub trait UserInterface {
     ) -> Result<bool, UiError>;
 }
 
-#[derive(Default)]
-pub struct TerminalUi;
+pub struct TerminalUi {
+    translator: Translator,
+}
+
+impl TerminalUi {
+    pub fn new(translator: Translator) -> Self {
+        Self { translator }
+    }
+}
+
+impl Default for TerminalUi {
+    fn default() -> Self {
+        Self::new(Translator::english())
+    }
+}
 
 impl UserInterface for TerminalUi {
     fn render_candidates(&mut self, candidates: &[CommandCandidate]) {
         for (index, candidate) in candidates.iter().enumerate() {
+            let source = self.translator.source_label(&candidate.source);
+            let risk = self.translator.risk_label(candidate.risk);
             eprintln!(
-                "\nCandidate {}:\n  command: {}\n  explanation: {}\n  source: {}\n  risk: {}",
-                index + 1,
-                candidate.command,
-                candidate.explanation,
-                candidate.source.label(),
-                candidate.risk.as_str(),
+                "\n{}\n{}\n{}\n{}\n{}",
+                self.translator
+                    .message(Message::CandidateHeading(index + 1)),
+                self.translator
+                    .message(Message::CandidateCommand(&candidate.command)),
+                self.translator
+                    .message(Message::CandidateExplanation(&candidate.explanation)),
+                self.translator.message(Message::CandidateSource(&source)),
+                self.translator.message(Message::CandidateRisk(risk)),
             );
             for reason in &candidate.risk_reasons {
-                eprintln!("  risk reason: {reason}");
+                let reason = self.translator.risk_reason(*reason);
+                eprintln!(
+                    "{}",
+                    self.translator
+                        .message(Message::CandidateRiskReason(reason))
+                );
             }
         }
     }
@@ -38,18 +62,17 @@ impl UserInterface for TerminalUi {
         if count <= 1 {
             return Ok(Some(0));
         }
-        let input = prompt(&format!("Select a candidate [1-{count}] (empty cancels): "))?;
+        let input = prompt(&self.translator.message(Message::SelectCandidate(count)))?;
         if input.trim().is_empty() {
             return Ok(None);
         }
-        let selection = input
-            .trim()
-            .parse::<usize>()
-            .map_err(|_| UiError::InvalidInput("selection must be a number".to_owned()))?;
+        let selection = input.trim().parse::<usize>().map_err(|_| {
+            UiError::InvalidInput(self.translator.message(Message::SelectionNumber))
+        })?;
         if !(1..=count).contains(&selection) {
-            return Err(UiError::InvalidInput(format!(
-                "selection must be between 1 and {count}"
-            )));
+            return Err(UiError::InvalidInput(
+                self.translator.message(Message::SelectionRange(count)),
+            ));
         }
         Ok(Some(selection - 1))
     }
@@ -59,29 +82,19 @@ impl UserInterface for TerminalUi {
         confirmation: Confirmation,
         candidate: &CommandCandidate,
     ) -> Result<bool, UiError> {
-        match confirmation {
-            Confirmation::NormalAi => {
-                let answer = prompt(&format!("Execute exactly `{}`? [y/N]: ", candidate.command))?;
-                Ok(matches!(
-                    answer.trim().to_ascii_lowercase().as_str(),
-                    "y" | "yes"
-                ))
-            }
-            Confirmation::HighRisk => {
-                let answer = prompt(&format!(
-                    "HIGH RISK: execute exactly `{}`? Type `yes` to continue: ",
-                    candidate.command
-                ))?;
-                Ok(answer.trim() == "yes")
-            }
-            Confirmation::ExplicitHighRiskAi => {
-                let answer = prompt(&format!(
-                    "FINAL HIGH-RISK CONFIRMATION: type `{HIGH_RISK_PHRASE}`: "
-                ))?;
-                Ok(answer.trim() == HIGH_RISK_PHRASE)
-            }
-        }
+        let message = match confirmation {
+            Confirmation::NormalAi => Message::ConfirmNormal(&candidate.command),
+            Confirmation::HighRisk => Message::ConfirmHighRisk(&candidate.command),
+            Confirmation::FinalHighRiskAi => Message::ConfirmFinalHighRisk(&candidate.command),
+        };
+        let answer = prompt(&self.translator.message(message))?;
+        Ok(is_affirmative(&answer))
     }
+}
+
+fn is_affirmative(answer: &str) -> bool {
+    let answer = answer.trim().to_ascii_lowercase();
+    matches!(answer.as_str(), "y" | "yes" | "是" | "确认")
 }
 
 #[derive(Debug)]
@@ -123,4 +136,19 @@ fn prompt(message: &str) -> Result<String, UiError> {
         return Err(UiError::Unavailable);
     }
     Ok(input)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn confirmation_is_default_cancel_and_has_no_fixed_phrase_gate() {
+        for answer in ["", "n", "no", "cancel", "取消", "RUN HIGH RISK COMMAND"] {
+            assert!(!is_affirmative(answer), "{answer:?} must cancel");
+        }
+        for answer in ["y", "yes", "Y", "是", "确认"] {
+            assert!(is_affirmative(answer), "{answer:?} must confirm");
+        }
+    }
 }

@@ -16,11 +16,18 @@ pub struct OutputRequest {
 pub struct AcquiredOutput {
     pub value: Option<String>,
     pub source: OutputSource,
-    pub warnings: Vec<String>,
+    pub warnings: Vec<OutputWarning>,
+}
+
+#[derive(Clone, Debug)]
+pub enum OutputWarning {
+    ExplicitFile { path: PathBuf, error: String },
+    ExplicitStdin(String),
+    Tmux(String),
 }
 
 impl AcquiredOutput {
-    fn unavailable(warnings: Vec<String>) -> Self {
+    fn unavailable(warnings: Vec<OutputWarning>) -> Self {
         Self {
             value: None,
             source: OutputSource::Unavailable,
@@ -44,10 +51,10 @@ pub fn acquire(request: &OutputRequest, config: &Config) -> AcquiredOutput {
                     warnings,
                 }
             }
-            Err(error) => warnings.push(format!(
-                "could not read explicit output file {} ({error}); continuing without it",
-                path.display()
-            )),
+            Err(error) => warnings.push(OutputWarning::ExplicitFile {
+                path: path.clone(),
+                error: error.to_string(),
+            }),
         }
     } else if request.stdin {
         let mut bytes = Vec::new();
@@ -66,9 +73,7 @@ pub fn acquire(request: &OutputRequest, config: &Config) -> AcquiredOutput {
                     warnings,
                 }
             }
-            Err(error) => warnings.push(format!(
-                "could not read explicit output from stdin ({error}); continuing without it"
-            )),
+            Err(error) => warnings.push(OutputWarning::ExplicitStdin(error.to_string())),
         }
     }
 
@@ -81,9 +86,7 @@ pub fn acquire(request: &OutputRequest, config: &Config) -> AcquiredOutput {
                     warnings,
                 }
             }
-            Err(error) => warnings.push(format!(
-                "optional tmux output capture is unavailable ({error}); continuing without output"
-            )),
+            Err(error) => warnings.push(OutputWarning::Tmux(error)),
         }
     }
 

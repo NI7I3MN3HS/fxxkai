@@ -3,6 +3,7 @@ pub mod candidate;
 pub mod cli;
 pub mod config;
 pub mod context;
+pub mod i18n;
 pub mod json;
 pub mod output;
 pub mod policy;

@@ -45,7 +45,7 @@ fuck() {
         return "$__fxxkai_cli_status"
     fi
     if [[ -z "$__fxxkai_action" || "$__fxxkai_action" == *$'\n'* || "$__fxxkai_action" == *$'\r'* || "$__fxxkai_action" == *[[:cntrl:]]* ]]; then
-        printf '%s\n' 'fxxkai: rejected an invalid shell action' >&2
+        command fxxkai __shell-action-rejected >/dev/null
         return 125
     fi
     builtin eval -- "$__fxxkai_action"
@@ -80,7 +80,7 @@ fuck() {
         return "$__fxxkai_cli_status"
     fi
     if [[ -z "$__fxxkai_action" || "$__fxxkai_action" == *$'\n'* || "$__fxxkai_action" == *$'\r'* || "$__fxxkai_action" == *[[:cntrl:]]* ]]; then
-        print -u2 -- 'fxxkai: rejected an invalid shell action'
+        command fxxkai __shell-action-rejected >/dev/null
         return 125
     fi
     builtin eval -- "$__fxxkai_action"
@@ -88,7 +88,7 @@ fuck() {
 "#;
 
 const FISH_INTEGRATION: &str = r#"# fxxkai shell integration v1 (fish)
-function fuck --description 'Correct the previous command or generate one with AI'
+function fuck
     set -l __fxxkai_previous_status $status
     set -l __fxxkai_action
     set -l __fxxkai_cli_status
@@ -117,7 +117,7 @@ function fuck --description 'Correct the previous command or generate one with A
         return "$__fxxkai_cli_status"
     end
     if test (count $__fxxkai_action) -ne 1; or test -z "$__fxxkai_action"; or string match -rq '[[:cntrl:]]' -- "$__fxxkai_action"
-        printf '%s\n' 'fxxkai: rejected an invalid shell action' >&2
+        command fxxkai __shell-action-rejected >/dev/null
         return 125
     end
     eval "$__fxxkai_action"
@@ -690,7 +690,7 @@ mod tests {
             let code = integration(shell);
             assert!(code.contains("command fxxkai"));
             assert!(code.contains("eval"));
-            assert!(code.contains("rejected an invalid shell action"));
+            assert!(code.contains("__shell-action-rejected"));
             assert!(code.contains("--exit-code"));
         }
     }

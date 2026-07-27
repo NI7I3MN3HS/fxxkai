@@ -4,6 +4,7 @@ use crate::candidate::{
 };
 use crate::config::{redact_sensitive, Config, ConfigError, StructuredOutputMode};
 use crate::context::{CommandContext, InvocationMode, ShellKind};
+use crate::i18n::Language;
 use crate::json::{self, JsonValue};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -11,10 +12,13 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_HTTP_RESPONSE_BYTES: usize = 1024 * 1024;
 const STATUS_MARKER: &str = "\n__FXXKAI_HTTP_STATUS__:";
+const REQUEST_FILE_ATTEMPTS: usize = 64;
+static REQUEST_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 pub trait AiProvider {
     fn name(&self) -> &str;
@@ -24,16 +28,22 @@ pub trait AiProvider {
 #[derive(Clone)]
 pub struct OpenAiCompatibleProvider {
     config: Config,
+    language: Language,
 }
 
 impl OpenAiCompatibleProvider {
     pub fn new(config: Config) -> Self {
-        Self { config }
+        let language = config.language_context.language;
+        Self { config, language }
+    }
+
+    pub fn with_language(config: Config, language: Language) -> Self {
+        Self { config, language }
     }
 
     fn request(&self, context: &CommandContext, structured: bool) -> Result<HttpResponse, AiError> {
         let key = self.config.require_api_key().map_err(AiError::Config)?;
-        let request = build_request(&self.config, context, structured);
+        let request = build_request(&self.config, context, structured, self.language);
         let endpoint = format!(
             "{}/chat/completions",
             self.config.base_url.trim_end_matches('/')
@@ -252,10 +262,10 @@ impl TemporaryRequest {
             .duration_since(UNIX_EPOCH)
             .map(|duration| duration.as_nanos())
             .unwrap_or(0);
-        let path = std::env::temp_dir().join(format!(
-            "fxxkai-request-{}-{nonce}.json",
-            std::process::id()
-        ));
+        Self::create_with_nonce(content, nonce)
+    }
+
+    fn create_with_nonce(content: &[u8], nonce: u128) -> Result<Self, AiError> {
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -263,16 +273,39 @@ impl TemporaryRequest {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let mut file = options.open(&path).map_err(|error| {
-            AiError::Transport(format!("cannot create request buffer: {error}"))
-        })?;
-        file.write_all(content)
-            .and_then(|_| file.sync_all())
-            .map_err(|error| {
-                let _ = fs::remove_file(&path);
-                AiError::Transport(format!("cannot write request buffer: {error}"))
-            })?;
-        Ok(Self { path })
+        let mut last_collision = None;
+        for _ in 0..REQUEST_FILE_ATTEMPTS {
+            let sequence = REQUEST_FILE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "fxxkai-request-{}-{nonce}-{sequence}.json",
+                std::process::id()
+            ));
+            let mut file = match options.open(&path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    last_collision = Some(error);
+                    continue;
+                }
+                Err(error) => {
+                    return Err(AiError::Transport(format!(
+                        "cannot create request buffer: {error}"
+                    )))
+                }
+            };
+            file.write_all(content)
+                .and_then(|_| file.sync_all())
+                .map_err(|error| {
+                    let _ = fs::remove_file(&path);
+                    AiError::Transport(format!("cannot write request buffer: {error}"))
+                })?;
+            return Ok(Self { path });
+        }
+        Err(AiError::Transport(format!(
+            "cannot create request buffer: exhausted {REQUEST_FILE_ATTEMPTS} unique filename attempts ({})",
+            last_collision
+                .map(|error| error.to_string())
+                .unwrap_or_else(|| "temporary filename collision".to_owned())
+        )))
     }
 }
 
@@ -282,17 +315,32 @@ impl Drop for TemporaryRequest {
     }
 }
 
-fn build_request(config: &Config, context: &CommandContext, structured: bool) -> String {
+fn build_request(
+    config: &Config,
+    context: &CommandContext,
+    structured: bool,
+    language: Language,
+) -> String {
     let key = config
         .api_key
         .as_ref()
         .map(|value| value.expose())
         .unwrap_or_default();
     let user_context = minimized_context_json(context, &[key]);
+    let presentation_instruction = match language {
+        Language::ZhCn => {
+            "Write every explanation and refusal reason in natural Simplified Chinese (zh-CN)."
+        }
+        Language::En => "Write every explanation and refusal reason in English.",
+    };
     let system = if structured {
-        "You translate a minimized local context into safe shell command candidates. Return only data matching the supplied JSON Schema. Never include Markdown, commentary, risk labels, or confirmation advice. If you cannot answer safely, return cannot_safely_answer."
+        format!(
+            "You translate a minimized local context into safe shell command candidates. {presentation_instruction} Shell command content is executable source text: never translate or localize any command. Return only data matching the supplied JSON Schema. Never include Markdown, commentary, risk labels, or confirmation advice. If you cannot answer safely, return cannot_safely_answer."
+        )
     } else {
-        "You translate a minimized local context into safe shell command candidates. Return exactly one JSON object and no Markdown or prose. The object must be {\"status\":\"ok\",\"candidates\":[{\"command\":\"one single-line command\",\"explanation\":\"short explanation\"}]} or {\"status\":\"cannot_safely_answer\",\"candidates\":[],\"reason\":\"short reason\"}. Never provide risk labels or confirmation advice."
+        format!(
+            "You translate a minimized local context into safe shell command candidates. {presentation_instruction} Shell command content is executable source text: never translate or localize any command. Return exactly one JSON object and no Markdown or prose. The object must be {{\"status\":\"ok\",\"candidates\":[{{\"command\":\"one single-line command\",\"explanation\":\"short explanation\"}}]}} or {{\"status\":\"cannot_safely_answer\",\"candidates\":[],\"reason\":\"short reason\"}}. Never provide risk labels or confirmation advice."
+        )
     };
     let response_format = if structured {
         format!(",\"response_format\":{}", response_schema())
@@ -302,7 +350,7 @@ fn build_request(config: &Config, context: &CommandContext, structured: bool) ->
     format!(
         "{{\"model\":{},\"messages\":[{{\"role\":\"system\",\"content\":{}}},{{\"role\":\"user\",\"content\":{}}}]{} }}",
         json::quote(&config.model),
-        json::quote(system),
+        json::quote(&system),
         json::quote(&user_context),
         response_format,
     )
@@ -667,6 +715,15 @@ mod tests {
     }
 
     #[test]
+    fn strict_decoder_accepts_chinese_explanation_without_changing_command() {
+        let payload = r#"{"status":"ok","candidates":[{"command":"printf '%s' 文件","explanation":"输出文件二字。"}]}"#;
+        let candidates =
+            decode_chat_response(&outer(payload, "stop"), ShellKind::Bash, "fake").unwrap();
+        assert_eq!(candidates[0].command, "printf '%s' 文件");
+        assert_eq!(candidates[0].explanation, "输出文件二字。");
+    }
+
+    #[test]
     fn prose_fences_unknown_fields_and_multiline_are_rejected() {
         for payload in [
             "```json\n{}\n```",
@@ -707,11 +764,45 @@ mod tests {
     fn request_contains_minimized_context_but_no_key_or_unrelated_environment() {
         let mut config = Config::defaults(PathBuf::from("/tmp/config"));
         config.api_key = Some(SecretString::new("sk-super-secret-value".to_owned()).unwrap());
-        let request = build_request(&config, &context(ShellKind::Bash), true);
+        let request = build_request(&config, &context(ShellKind::Bash), true, Language::En);
         assert!(!request.contains("sk-super-secret-value"));
         assert!(!request.contains("UNRELATED"));
         assert!(request.contains("list files"));
         assert!(request.contains("json_schema"));
+        assert!(request.contains("in English"));
+        assert!(request.contains("never translate or localize any command"));
+    }
+
+    #[test]
+    fn request_uses_selected_explanation_language_without_changing_schema() {
+        let config = Config::defaults(PathBuf::from("/tmp/config"));
+        let request = build_request(&config, &context(ShellKind::Bash), false, Language::ZhCn);
+        assert!(request.contains("Simplified Chinese (zh-CN)"));
+        assert!(request.contains("\\\"command\\\""));
+        assert!(request.contains("\\\"explanation\\\""));
+        assert!(request.contains("never translate or localize any command"));
+    }
+
+    #[test]
+    fn request_buffers_with_identical_clock_nonces_do_not_collide() {
+        let first = TemporaryRequest::create_with_nonce(b"first", 0).unwrap();
+        let second = TemporaryRequest::create_with_nonce(b"second", 0).unwrap();
+
+        assert_ne!(first.path, second.path);
+        assert_eq!(fs::read(&first.path).unwrap(), b"first");
+        assert_eq!(fs::read(&second.path).unwrap(), b"second");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&first.path).unwrap().permissions().mode() & 0o077,
+                0
+            );
+        }
+
+        let first_path = first.path.clone();
+        drop(first);
+        assert!(!first_path.exists());
     }
 
     #[test]

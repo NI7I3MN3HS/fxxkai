@@ -1,3 +1,4 @@
+use crate::risk::RiskReason;
 use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::fmt;
@@ -52,7 +53,7 @@ pub struct CommandCandidate {
     pub specificity: u16,
     pub risk_hint: RiskLevel,
     pub risk: RiskLevel,
-    pub risk_reasons: Vec<String>,
+    pub risk_reasons: Vec<RiskReason>,
 }
 
 impl CommandCandidate {

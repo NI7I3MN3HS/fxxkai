@@ -1,0 +1,6 @@
+{"file": ".trellis/spec/backend/index.md", "reason": "Backend package entry point and pre-development checklist for the Rust CLI."}
+{"file": ".trellis/spec/backend/cli-command-assistant.md", "reason": "Executable contract for CLI signatures, configuration, risk policy, shell integration, and the stdout action boundary."}
+{"file": ".trellis/spec/backend/logging-guidelines.md", "reason": "Redaction and diagnostic-output guidance for localized errors, API credentials, and captured command output."}
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "Required guidance for tracing locale and messages across config, CLI, rules, AI, UI, protocol, and shell boundaries."}
+{"file": ".trellis/tasks/archive/2026-07/07-27-ai-cli-command-assistant/research/local-rule-engines.md", "reason": "Original local-rule contracts and safety invariants that localization must preserve while translating explanations."}
+{"file": ".trellis/tasks/archive/2026-07/07-27-ai-cli-command-assistant/research/model-api.md", "reason": "Model request, strict response, credential, and fallback constraints to preserve while adding explanation-language instructions."}

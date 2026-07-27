@@ -1,12 +1,10 @@
 use crate::candidate::{CandidateSource, RiskLevel};
 
-pub const HIGH_RISK_PHRASE: &str = "RUN HIGH RISK COMMAND";
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Confirmation {
     NormalAi,
     HighRisk,
-    ExplicitHighRiskAi,
+    FinalHighRiskAi,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -18,7 +16,7 @@ pub struct ExecutionPolicy {
 const NONE: &[Confirmation] = &[];
 const AI_NORMAL: &[Confirmation] = &[Confirmation::NormalAi];
 const LOCAL_HIGH: &[Confirmation] = &[Confirmation::HighRisk];
-const AI_HIGH: &[Confirmation] = &[Confirmation::NormalAi, Confirmation::ExplicitHighRiskAi];
+const AI_HIGH: &[Confirmation] = &[Confirmation::NormalAi, Confirmation::FinalHighRiskAi];
 
 pub fn policy_for(source: &CandidateSource, risk: RiskLevel) -> ExecutionPolicy {
     match (source, risk) {

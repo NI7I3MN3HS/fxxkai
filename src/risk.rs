@@ -1,10 +1,47 @@
 use crate::candidate::RiskLevel;
 use std::collections::BTreeSet;
 
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum RiskReason {
+    FileRedirection,
+    UnclassifiedShellSyntax,
+    PrivilegeElevation,
+    FilesystemDeletion,
+    DiskMutation,
+    RawDataWrite,
+    PermissionMutation,
+    FilesystemMutation,
+    RemoteMutation,
+    SystemStateMutation,
+    DynamicShellEvaluation,
+    DynamicCommandString,
+    DynamicInterpreterString,
+    ProcessTermination,
+    RemoteFileDownload,
+    PossibleRemoteFileDownload,
+    InPlaceEdit,
+    DirectDeviceAccess,
+    DestructiveForceOption,
+    RemotePipeToInterpreter,
+    RepositoryClean,
+    RepositoryDiscard,
+    RemoteRepositoryForceUpdate,
+    RepositoryStateDeletion,
+    PackageStateMutation,
+    ContainerStateMutation,
+    UnterminatedSingleQuote,
+    DanglingEscape,
+    DynamicExpansion,
+    UnterminatedDoubleQuote,
+    ForbiddenControlCharacter,
+    EmptyCommand,
+    SourceHighRiskHint,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RiskAssessment {
     pub level: RiskLevel,
-    pub reasons: Vec<String>,
+    pub reasons: Vec<RiskReason>,
 }
 
 impl RiskAssessment {
@@ -15,7 +52,7 @@ impl RiskAssessment {
         }
     }
 
-    fn high(reasons: BTreeSet<String>) -> Self {
+    fn high(reasons: BTreeSet<RiskReason>) -> Self {
         Self {
             level: RiskLevel::High,
             reasons: reasons.into_iter().collect(),
@@ -51,13 +88,10 @@ pub fn classify(command: &str) -> RiskAssessment {
         if let Token::Operator(operator) = token {
             match operator.as_str() {
                 ">" | ">>" => {
-                    reasons
-                        .insert("overwrites or appends to a file through redirection".to_owned());
+                    reasons.insert(RiskReason::FileRedirection);
                 }
                 ";" | "&" | "(" | ")" | "<<" | "<(" | ">(" => {
-                    reasons.insert(
-                        "uses shell syntax that cannot be classified confidently".to_owned(),
-                    );
+                    reasons.insert(RiskReason::UnclassifiedShellSyntax);
                 }
                 _ => {}
             }
@@ -68,49 +102,49 @@ pub fn classify(command: &str) -> RiskAssessment {
         let next = words.get(index + 1).map(String::as_str);
         match word.as_str() {
             "sudo" | "doas" | "pkexec" => {
-                reasons.insert("uses privilege elevation".to_owned());
+                reasons.insert(RiskReason::PrivilegeElevation);
             }
             "rm" | "shred" | "unlink" | "rmdir" => {
-                reasons.insert("deletes filesystem content".to_owned());
+                reasons.insert(RiskReason::FilesystemDeletion);
             }
             "find" if words[index..].iter().any(|value| value == "-delete") => {
-                reasons.insert("deletes filesystem content".to_owned());
+                reasons.insert(RiskReason::FilesystemDeletion);
             }
             "mkfs" | "fdisk" | "parted" | "diskutil" => {
-                reasons.insert("can modify disks or filesystems".to_owned());
+                reasons.insert(RiskReason::DiskMutation);
             }
             "dd" => {
-                reasons.insert("can write raw data to a file or device".to_owned());
+                reasons.insert(RiskReason::RawDataWrite);
             }
             "chmod" | "chown" | "chgrp" | "setfacl" => {
-                reasons.insert("changes permissions or ownership".to_owned());
+                reasons.insert(RiskReason::PermissionMutation);
             }
             "mkdir" | "truncate" | "touch" | "mv" | "cp" | "install" | "tee" => {
-                reasons.insert("mutates filesystem content".to_owned());
+                reasons.insert(RiskReason::FilesystemMutation);
             }
             "ssh" | "mosh" | "scp" | "sftp" | "rsync" => {
-                reasons.insert("executes or mutates data on a remote system".to_owned());
+                reasons.insert(RiskReason::RemoteMutation);
             }
             "shutdown" | "reboot" | "halt" | "poweroff" | "systemctl" | "service" | "launchctl" => {
-                reasons.insert("changes system or service state".to_owned());
+                reasons.insert(RiskReason::SystemStateMutation);
             }
             "eval" | "source" => {
-                reasons.insert("dynamically evaluates shell content".to_owned());
+                reasons.insert(RiskReason::DynamicShellEvaluation);
             }
             "bash" | "zsh" | "fish" | "sh" if next == Some("-c") => {
-                reasons.insert("dynamically evaluates a command string".to_owned());
+                reasons.insert(RiskReason::DynamicCommandString);
             }
             "python" | "python3" | "node" if matches!(next, Some("-c" | "-e")) => {
-                reasons.insert("dynamically evaluates an interpreter command string".to_owned());
+                reasons.insert(RiskReason::DynamicInterpreterString);
             }
             "perl" | "ruby" if next == Some("-e") => {
-                reasons.insert("dynamically evaluates an interpreter command string".to_owned());
+                reasons.insert(RiskReason::DynamicInterpreterString);
             }
             "php" if next == Some("-r") => {
-                reasons.insert("dynamically evaluates an interpreter command string".to_owned());
+                reasons.insert(RiskReason::DynamicInterpreterString);
             }
             "kill" | "killall" | "pkill" => {
-                reasons.insert("terminates processes".to_owned());
+                reasons.insert(RiskReason::ProcessTermination);
             }
             "git" => classify_git(&words[index..], &mut reasons),
             "docker" | "podman" => classify_container_mutation(&words[index..], &mut reasons),
@@ -124,27 +158,27 @@ pub fn classify(command: &str) -> RiskAssessment {
                         || value.starts_with("--output=")
                 }) =>
             {
-                reasons.insert("downloads remote content to a file".to_owned());
+                reasons.insert(RiskReason::RemoteFileDownload);
             }
             "wget" | "fetch" => {
-                reasons.insert("can download remote content to a file".to_owned());
+                reasons.insert(RiskReason::PossibleRemoteFileDownload);
             }
             "sed" if words[index..].iter().any(|value| value == "-i") => {
-                reasons.insert("edits files in place".to_owned());
+                reasons.insert(RiskReason::InPlaceEdit);
             }
             _ => {}
         }
 
         if word.starts_with("/dev/") && word != "/dev/null" {
-            reasons.insert("references a device directly".to_owned());
+            reasons.insert(RiskReason::DirectDeviceAccess);
         }
         if matches!(word.as_str(), "--force" | "--force-with-lease" | "--hard") {
-            reasons.insert("uses a destructive force option".to_owned());
+            reasons.insert(RiskReason::DestructiveForceOption);
         }
     }
 
     if remote_download_is_piped_to_interpreter(&tokens) {
-        reasons.insert("pipes remote content into an interpreter".to_owned());
+        reasons.insert(RiskReason::RemotePipeToInterpreter);
     }
 
     if reasons.is_empty() {
@@ -154,12 +188,12 @@ pub fn classify(command: &str) -> RiskAssessment {
     }
 }
 
-fn classify_git(words: &[String], reasons: &mut BTreeSet<String>) {
+fn classify_git(words: &[String], reasons: &mut BTreeSet<RiskReason>) {
     if words.iter().any(|word| word == "clean") {
-        reasons.insert("removes untracked repository content".to_owned());
+        reasons.insert(RiskReason::RepositoryClean);
     }
     if words.iter().any(|word| word == "reset") && words.iter().any(|word| word == "--hard") {
-        reasons.insert("discards repository changes".to_owned());
+        reasons.insert(RiskReason::RepositoryDiscard);
     }
     if words.iter().any(|word| word == "push")
         && words.iter().any(|word| {
@@ -167,7 +201,7 @@ fn classify_git(words: &[String], reasons: &mut BTreeSet<String>) {
                 || word.starts_with('+')
         })
     {
-        reasons.insert("force-updates a remote repository".to_owned());
+        reasons.insert(RiskReason::RemoteRepositoryForceUpdate);
     }
     if words.iter().any(|word| word == "restore")
         || (words.iter().any(|word| word == "branch")
@@ -175,7 +209,7 @@ fn classify_git(words: &[String], reasons: &mut BTreeSet<String>) {
                 .iter()
                 .any(|word| matches!(word.as_str(), "-d" | "--delete")))
     {
-        reasons.insert("can discard or delete repository state".to_owned());
+        reasons.insert(RiskReason::RepositoryStateDeletion);
     }
 }
 
@@ -183,7 +217,7 @@ fn classify_package_mutation(
     manager: &str,
     next: Option<&str>,
     words: &[String],
-    reasons: &mut BTreeSet<String>,
+    reasons: &mut BTreeSet<RiskReason>,
 ) {
     let mutating = match manager {
         "apt" | "apt-get" | "dnf" | "yum" | "brew" => matches!(
@@ -228,11 +262,11 @@ fn classify_package_mutation(
         _ => false,
     };
     if mutating || words.iter().any(|word| word == "--global" || word == "-g") {
-        reasons.insert("changes installed packages or system package state".to_owned());
+        reasons.insert(RiskReason::PackageStateMutation);
     }
 }
 
-fn classify_container_mutation(words: &[String], reasons: &mut BTreeSet<String>) {
+fn classify_container_mutation(words: &[String], reasons: &mut BTreeSet<RiskReason>) {
     if words.iter().skip(1).any(|word| {
         matches!(
             word.as_str(),
@@ -255,7 +289,7 @@ fn classify_container_mutation(words: &[String], reasons: &mut BTreeSet<String>)
                 | "up"
         )
     }) {
-        reasons.insert("changes container, image, or remote registry state".to_owned());
+        reasons.insert(RiskReason::ContainerStateMutation);
     }
 }
 
@@ -294,7 +328,7 @@ fn remote_download_is_piped_to_interpreter(tokens: &[Token]) -> bool {
     false
 }
 
-fn lex(input: &str) -> Result<Vec<Token>, String> {
+fn lex(input: &str) -> Result<Vec<Token>, RiskReason> {
     let mut tokens = Vec::new();
     let mut word = String::new();
     let mut chars = input.chars().peekable();
@@ -311,7 +345,7 @@ fn lex(input: &str) -> Result<Vec<Token>, String> {
                     word.push(value);
                 }
                 if !closed {
-                    return Err("contains an unterminated single-quoted string".to_owned());
+                    return Err(RiskReason::UnterminatedSingleQuote);
                 }
             }
             '"' => {
@@ -324,33 +358,28 @@ fn lex(input: &str) -> Result<Vec<Token>, String> {
                         }
                         '\\' => {
                             let Some(escaped) = chars.next() else {
-                                return Err("contains a dangling escape".to_owned());
+                                return Err(RiskReason::DanglingEscape);
                             };
                             word.push(escaped);
                         }
                         '$' | '`' => {
-                            return Err(
-                                "contains dynamic expansion that cannot be classified confidently"
-                                    .to_owned(),
-                            );
+                            return Err(RiskReason::DynamicExpansion);
                         }
                         _ => word.push(value),
                     }
                 }
                 if !closed {
-                    return Err("contains an unterminated double-quoted string".to_owned());
+                    return Err(RiskReason::UnterminatedDoubleQuote);
                 }
             }
             '\\' => {
                 let Some(escaped) = chars.next() else {
-                    return Err("contains a dangling escape".to_owned());
+                    return Err(RiskReason::DanglingEscape);
                 };
                 word.push(escaped);
             }
             '$' | '`' => {
-                return Err(
-                    "contains dynamic expansion that cannot be classified confidently".to_owned(),
-                );
+                return Err(RiskReason::DynamicExpansion);
             }
             '&' | '|' | '>' | '<' => {
                 push_word(&mut tokens, &mut word);
@@ -370,14 +399,14 @@ fn lex(input: &str) -> Result<Vec<Token>, String> {
                 tokens.push(Token::Operator(character.to_string()));
             }
             value if value.is_control() => {
-                return Err("contains a forbidden control character".to_owned());
+                return Err(RiskReason::ForbiddenControlCharacter);
             }
             value => word.push(value),
         }
     }
     push_word(&mut tokens, &mut word);
     if tokens.is_empty() {
-        return Err("is empty".to_owned());
+        return Err(RiskReason::EmptyCommand);
     }
     Ok(tokens)
 }

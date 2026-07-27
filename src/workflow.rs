@@ -1,9 +1,10 @@
 use crate::ai::{AiError, AiProvider};
 use crate::candidate::{qualified_local_candidate, CandidateSource, CommandCandidate, RiskLevel};
 use crate::context::{CommandContext, InvocationMode};
+use crate::i18n::{Message, Translator};
 use crate::policy::policy_for;
 use crate::protocol::AuthorizedAction;
-use crate::risk;
+use crate::risk::{self, RiskReason};
 use crate::rules;
 use crate::ui::{UiError, UserInterface};
 use std::fmt;
@@ -11,6 +12,7 @@ use std::fmt;
 pub struct Workflow<'a, P, U> {
     provider: &'a P,
     ui: &'a mut U,
+    translator: Translator,
 }
 
 impl<'a, P, U> Workflow<'a, P, U>
@@ -19,7 +21,15 @@ where
     U: UserInterface,
 {
     pub fn new(provider: &'a P, ui: &'a mut U) -> Self {
-        Self { provider, ui }
+        Self::with_translator(provider, ui, Translator::english())
+    }
+
+    pub fn with_translator(provider: &'a P, ui: &'a mut U, translator: Translator) -> Self {
+        Self {
+            provider,
+            ui,
+            translator,
+        }
     }
 
     pub fn run(&mut self, context: &CommandContext) -> Result<AuthorizedAction, WorkflowError> {
@@ -28,7 +38,7 @@ where
             InvocationMode::Generate { intent } => {
                 if intent.trim().is_empty() {
                     return Err(WorkflowError::InvalidInvocation(
-                        "natural-language intent is empty".to_owned(),
+                        self.translator.message(Message::IntentEmpty),
                     ));
                 }
                 let candidates = self.provider.candidates(context)?;
@@ -40,23 +50,22 @@ where
     fn run_fix(&mut self, context: &CommandContext) -> Result<AuthorizedAction, WorkflowError> {
         let previous = context.previous_command.as_deref().ok_or_else(|| {
             WorkflowError::InvalidInvocation(
-                "cannot find the previous command; run through an installed shell integration"
-                    .to_owned(),
+                self.translator.message(Message::PreviousCommandMissing),
             )
         })?;
         if previous.trim().is_empty() {
             return Err(WorkflowError::InvalidInvocation(
-                "the previous command is empty".to_owned(),
+                self.translator.message(Message::PreviousCommandEmpty),
             ));
         }
         if context.previous_exit_code == Some(0) {
             return Err(WorkflowError::InvalidInvocation(
-                "the previous command succeeded, so there is nothing to correct".to_owned(),
+                self.translator.message(Message::PreviousCommandSucceeded),
             ));
         }
         if context.previous_exit_code.is_none() {
             return Err(WorkflowError::InvalidInvocation(
-                "the previous exit status is unavailable".to_owned(),
+                self.translator.message(Message::PreviousStatusMissing),
             ));
         }
         let first = previous
@@ -66,12 +75,11 @@ where
             .trim_matches(['\'', '"']);
         if matches!(first, "fuck" | "fxxkai") {
             return Err(WorkflowError::InvalidInvocation(
-                "refusing to correct the assistant invocation itself; run another command first"
-                    .to_owned(),
+                self.translator.message(Message::RefuseSelfCorrection),
             ));
         }
 
-        let local = rules::evaluate(context);
+        let local = rules::evaluate_with_translator(context, self.translator);
         if let Some(candidate) = qualified_local_candidate(&local).cloned() {
             return self.authorize(vec![candidate]);
         }
@@ -91,9 +99,7 @@ where
             candidate.risk = candidate.risk_hint.max(assessment.level);
             candidate.risk_reasons = assessment.reasons;
             if candidate.risk_hint == RiskLevel::High && candidate.risk_reasons.is_empty() {
-                candidate
-                    .risk_reasons
-                    .push("the candidate source marks this operation as high risk".to_owned());
+                candidate.risk_reasons.push(RiskReason::SourceHighRiskHint);
             }
         }
         self.ui.render_candidates(&candidates);
@@ -106,13 +112,16 @@ where
         };
         let candidate = candidates.get(selected).ok_or_else(|| {
             WorkflowError::InvalidInvocation(
-                "candidate selection was outside the available range".to_owned(),
+                self.translator.message(Message::CandidateSelectionRange),
             )
         })?;
         let policy = policy_for(&candidate.source, candidate.risk);
         if policy.may_auto_execute {
             if let CandidateSource::LocalRule(rule) = &candidate.source {
-                eprintln!("Applying local rule `{rule}`.");
+                eprintln!(
+                    "{}",
+                    self.translator.message(Message::ApplyingLocalRule(rule))
+                );
             }
         }
         for confirmation in policy.confirmations {
@@ -120,8 +129,9 @@ where
                 return Err(WorkflowError::Cancelled);
             }
         }
-        AuthorizedAction::new(candidate.command.clone())
-            .map_err(|error| WorkflowError::InvalidCandidate(error.to_string()))
+        AuthorizedAction::new(candidate.command.clone()).map_err(|error| {
+            WorkflowError::InvalidCandidate(self.translator.candidate_error(&error))
+        })
     }
 }
 
@@ -171,7 +181,7 @@ mod tests {
     use super::*;
     use crate::candidate::CandidateSource;
     use crate::context::{OsFamily, OutputSource, ShellKind};
-    use crate::policy::{Confirmation, HIGH_RISK_PHRASE};
+    use crate::policy::Confirmation;
     use std::cell::Cell;
     use std::path::PathBuf;
 
@@ -358,7 +368,7 @@ mod tests {
         ));
         assert_eq!(
             cancel_second.confirmations,
-            vec![Confirmation::NormalAi, Confirmation::ExplicitHighRiskAi]
+            vec![Confirmation::NormalAi, Confirmation::FinalHighRiskAi]
         );
 
         let mut approve = FakeUi {
@@ -369,7 +379,6 @@ mod tests {
             .run(&generate_context())
             .unwrap();
         assert_eq!(action.command(), "rm -rf ./generated");
-        assert_eq!(HIGH_RISK_PHRASE, "RUN HIGH RISK COMMAND");
     }
 
     #[test]
@@ -428,5 +437,37 @@ mod tests {
             .unwrap();
         assert_eq!(action.command(), "pwd");
         assert_eq!(ui.confirmations.len(), 1);
+    }
+
+    #[test]
+    fn presentation_language_never_changes_authorized_command_bytes() {
+        let provider = FakeProvider {
+            calls: Cell::new(0),
+            candidates: vec![candidate("printf '%s' 文件")],
+        };
+        let mut english_ui = FakeUi {
+            answers: vec![true],
+            ..FakeUi::default()
+        };
+        let english = Workflow::with_translator(
+            &provider,
+            &mut english_ui,
+            Translator::for_language(crate::i18n::Language::En),
+        )
+        .run(&generate_context())
+        .unwrap();
+
+        let mut chinese_ui = FakeUi {
+            answers: vec![true],
+            ..FakeUi::default()
+        };
+        let chinese = Workflow::with_translator(
+            &provider,
+            &mut chinese_ui,
+            Translator::for_language(crate::i18n::Language::ZhCn),
+        )
+        .run(&generate_context())
+        .unwrap();
+        assert_eq!(english.command().as_bytes(), chinese.command().as_bytes());
     }
 }

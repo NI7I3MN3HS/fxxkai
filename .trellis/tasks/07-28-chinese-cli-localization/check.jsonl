@@ -1,0 +1,7 @@
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "Project quality checklist to apply during the independent localization review."}
+{"file": ".trellis/spec/backend/cli-command-assistant.md", "reason": "Authoritative safety, compatibility, confirmation-count, shell, and stdout protocol contract."}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "Error-boundary guidance for reviewing localized domain and operational failures."}
+{"file": ".trellis/spec/backend/logging-guidelines.md", "reason": "Redaction guidance for checking localized diagnostics and provider failures."}
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "Cross-layer audit checklist from locale resolution through parent-shell execution."}
+{"file": ".trellis/tasks/archive/2026-07/07-27-ai-cli-command-assistant/research/local-rule-engines.md", "reason": "Rule qualification, ranking, and risk invariants to compare before and after localization."}
+{"file": ".trellis/tasks/archive/2026-07/07-27-ai-cli-command-assistant/research/model-api.md", "reason": "Strict model schema, fallback, privacy, and credential constraints for AI prompt review."}

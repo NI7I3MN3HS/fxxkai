@@ -1,3 +1,6 @@
+use crate::i18n::{
+    resolve_language, LanguageContext, LanguageError, LanguagePreference, Translator,
+};
 use crate::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -81,6 +84,8 @@ pub struct Config {
     pub tmux_capture: bool,
     pub max_output_bytes: usize,
     pub max_output_lines: usize,
+    pub language: LanguagePreference,
+    pub language_context: LanguageContext,
     pub path: PathBuf,
 }
 
@@ -98,6 +103,8 @@ impl fmt::Debug for Config {
             .field("tmux_capture", &self.tmux_capture)
             .field("max_output_bytes", &self.max_output_bytes)
             .field("max_output_lines", &self.max_output_lines)
+            .field("language", &self.language)
+            .field("language_context", &self.language_context)
             .field("path", &self.path)
             .finish()
     }
@@ -116,6 +123,8 @@ impl Config {
             tmux_capture: false,
             max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
             max_output_lines: DEFAULT_MAX_OUTPUT_LINES,
+            language: LanguagePreference::Auto,
+            language_context: LanguageContext::default(),
             path,
         }
     }
@@ -135,6 +144,9 @@ impl Config {
         path: &Path,
         environment: &BTreeMap<String, String>,
     ) -> Result<Self, ConfigError> {
+        if let Some(value) = environment.get("FXXKAI_LANG") {
+            LanguagePreference::parse_for("FXXKAI_LANG", value).map_err(ConfigError::Language)?;
+        }
         let mut config = Self::defaults(path.to_path_buf());
         if path.exists() {
             let content = fs::read_to_string(path)
@@ -146,6 +158,8 @@ impl Config {
             apply_entries(&mut config, &entries)?;
         }
         apply_environment(&mut config, environment)?;
+        config.language_context =
+            resolve_language(config.language, environment).map_err(ConfigError::Language)?;
         validate_config(&config)?;
         Ok(config)
     }
@@ -160,21 +174,7 @@ impl Config {
     }
 
     pub fn redacted_summary(&self) -> String {
-        format!(
-            "config: {}\napi_key: {}\nbase_url: {}\nmodel: {}\nstructured_output: {}\ntimeout_seconds: {}\nai_enabled: {}\ntmux_capture: {}",
-            self.path.display(),
-            if self.api_key.is_some() {
-                "[configured]"
-            } else {
-                "[not configured]"
-            },
-            self.base_url,
-            self.model,
-            self.structured_output.as_str(),
-            self.timeout_seconds,
-            self.ai_enabled,
-            self.tmux_capture,
-        )
+        Translator::for_language(crate::i18n::Language::En).config_summary(self)
     }
 }
 
@@ -186,6 +186,7 @@ pub enum ConfigError {
     Invalid(String),
     InsecurePermissions(PathBuf, u32),
     MissingCredential(String),
+    Language(LanguageError),
 }
 
 impl fmt::Display for ConfigError {
@@ -207,6 +208,7 @@ impl fmt::Display for ConfigError {
             Self::Invalid(message) | Self::MissingCredential(message) => {
                 formatter.write_str(message)
             }
+            Self::Language(error) => write!(formatter, "{error}"),
             Self::InsecurePermissions(path, mode) => write!(
                 formatter,
                 "config {} contains an API key but has permissions {:o}; run `chmod 600 {}`",
@@ -231,7 +233,7 @@ pub fn config_path() -> Result<PathBuf, ConfigError> {
         .join("config.toml"))
 }
 
-fn dedicated_environment() -> BTreeMap<String, String> {
+pub fn dedicated_environment() -> BTreeMap<String, String> {
     [
         "FXXKAI_API_KEY",
         "FXXKAI_BASE_URL",
@@ -240,10 +242,50 @@ fn dedicated_environment() -> BTreeMap<String, String> {
         "FXXKAI_TIMEOUT_SECONDS",
         "FXXKAI_AI_ENABLED",
         "FXXKAI_TMUX_CAPTURE",
+        "FXXKAI_LANG",
+        "LC_ALL",
+        "LC_MESSAGES",
+        "LANG",
     ]
     .into_iter()
-    .filter_map(|key| env::var(key).ok().map(|value| (key.to_owned(), value)))
+    .filter_map(|key| {
+        let value = if matches!(key, "FXXKAI_LANG" | "LC_ALL" | "LC_MESSAGES" | "LANG") {
+            env::var_os(key).map(|value| value.to_string_lossy().into_owned())
+        } else {
+            env::var(key).ok()
+        }?;
+        Some((key.to_owned(), value))
+    })
     .collect()
+}
+
+pub fn load_language_context() -> Result<LanguageContext, ConfigError> {
+    let path = config_path()?;
+    let environment = dedicated_environment();
+    load_language_context_from(&path, &environment)
+}
+
+pub fn load_language_context_from(
+    path: &Path,
+    environment: &BTreeMap<String, String>,
+) -> Result<LanguageContext, ConfigError> {
+    if let Some(value) = environment.get("FXXKAI_LANG") {
+        let preference =
+            LanguagePreference::parse_for("FXXKAI_LANG", value).map_err(ConfigError::Language)?;
+        return resolve_language(preference, environment).map_err(ConfigError::Language);
+    }
+    let configured = if path.exists() {
+        let content =
+            fs::read_to_string(path).map_err(|error| ConfigError::Io(path.to_path_buf(), error))?;
+        let entries = parse_config_text(&content)?;
+        match entries.get("language") {
+            Some(value) => LanguagePreference::parse(value).map_err(ConfigError::Language)?,
+            None => LanguagePreference::Auto,
+        }
+    } else {
+        LanguagePreference::Auto
+    };
+    resolve_language(configured, environment).map_err(ConfigError::Language)
 }
 
 fn parse_config_text(content: &str) -> Result<BTreeMap<String, String>, ConfigError> {
@@ -331,6 +373,7 @@ fn apply_entries(
         "tmux_capture",
         "max_output_bytes",
         "max_output_lines",
+        "language",
     ]
     .into_iter()
     .collect();
@@ -370,6 +413,9 @@ fn apply_entries(
     }
     if let Some(value) = entries.get("max_output_lines") {
         config.max_output_lines = parse_usize("max_output_lines", value)?;
+    }
+    if let Some(value) = entries.get("language") {
+        config.language = LanguagePreference::parse(value).map_err(ConfigError::Language)?;
     }
     Ok(())
 }
@@ -633,7 +679,7 @@ pub fn save(config: &Config) -> Result<(), ConfigError> {
 
 fn serialize(config: &Config) -> String {
     let mut output = format!(
-        "version = {}\nbase_url = {}\nmodel = {}\nstructured_output = {}\ntimeout_seconds = {}\nai_enabled = {}\ntmux_capture = {}\nmax_output_bytes = {}\nmax_output_lines = {}\n",
+        "version = {}\nbase_url = {}\nmodel = {}\nstructured_output = {}\ntimeout_seconds = {}\nai_enabled = {}\ntmux_capture = {}\nmax_output_bytes = {}\nmax_output_lines = {}\nlanguage = {}\n",
         config.version,
         json::quote(&config.base_url),
         json::quote(&config.model),
@@ -643,6 +689,7 @@ fn serialize(config: &Config) -> String {
         config.tmux_capture,
         config.max_output_bytes,
         config.max_output_lines,
+        json::quote(config.language.as_str()),
     );
     if let Some(key) = &config.api_key {
         output.push_str("api_key = ");
@@ -785,6 +832,70 @@ mod tests {
         assert!(!value.contains("secret-value"));
         assert!(!value.contains("sk-test-example"));
         assert!(value.contains("safe line"));
+    }
+
+    #[test]
+    fn language_round_trips_and_old_files_default_to_auto() {
+        let root = temporary_path("language-roundtrip");
+        let path = root.join("config.toml");
+        let mut config = Config::defaults(path.clone());
+        config.language = LanguagePreference::ZhCn;
+        save(&config).unwrap();
+
+        let loaded = Config::load_from(&path, &BTreeMap::new()).unwrap();
+        assert_eq!(loaded.language, LanguagePreference::ZhCn);
+        assert_eq!(
+            loaded.language_context.language,
+            crate::i18n::Language::ZhCn
+        );
+        assert_eq!(
+            loaded.language_context.source,
+            crate::i18n::LanguageSource::Config
+        );
+        assert!(fs::read_to_string(&path)
+            .unwrap()
+            .contains("language = \"zh-CN\""));
+
+        fs::write(&path, "version = 1\n").unwrap();
+        let old = Config::load_from(&path, &BTreeMap::new()).unwrap();
+        assert_eq!(old.language, LanguagePreference::Auto);
+        assert_eq!(
+            old.language_context.source,
+            crate::i18n::LanguageSource::EnglishFallback
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn language_environment_override_and_invalid_values_are_explicit() {
+        let root = temporary_path("language-precedence");
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("config.toml");
+        fs::write(&path, "version = 1\nlanguage = \"zh-CN\"\n").unwrap();
+
+        let environment = BTreeMap::from([
+            ("FXXKAI_LANG".to_owned(), "en".to_owned()),
+            ("LANG".to_owned(), "zh_CN.UTF-8".to_owned()),
+        ]);
+        let config = Config::load_from(&path, &environment).unwrap();
+        assert_eq!(config.language, LanguagePreference::ZhCn);
+        assert_eq!(config.language_context.language, crate::i18n::Language::En);
+        assert_eq!(
+            config.language_context.source,
+            crate::i18n::LanguageSource::FxxkaiLang
+        );
+
+        let invalid_environment = BTreeMap::from([("FXXKAI_LANG".to_owned(), "zh".to_owned())]);
+        assert!(matches!(
+            Config::load_from(&path, &invalid_environment),
+            Err(ConfigError::Language(_))
+        ));
+        fs::write(&path, "version = 1\nlanguage = \"zh\"\n").unwrap();
+        assert!(matches!(
+            Config::load_from(&path, &BTreeMap::new()),
+            Err(ConfigError::Language(_))
+        ));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]

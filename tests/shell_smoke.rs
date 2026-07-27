@@ -64,6 +64,10 @@ fn shell_command(
         .env("FXXKAI_RESULT", result)
         .env("FXXKAI_FAKE_MODE", mode)
         .env(
+            "FXXKAI_LANG",
+            if mode.ends_with("-zh") { "zh-CN" } else { "en" },
+        )
+        .env(
             "fish_history",
             format!("fxxkai_test_{}", std::process::id()),
         )
@@ -78,15 +82,23 @@ fn install_fake_binary(root: &Path) {
     fs::write(
         &executable,
         r#"#!/bin/sh
+if [ "${1:-}" = "__shell-action-rejected" ]; then
+    if [ "${FXXKAI_LANG:-en}" = "zh-CN" ]; then
+        printf '%s\n' 'fxxkai: 已拒绝无效的 Shell 操作' >&2
+    else
+        printf '%s\n' 'fxxkai: rejected an invalid shell action' >&2
+    fi
+    exit 0
+fi
 : > "$FXXKAI_ARG_LOG"
 for argument in "$@"; do
     printf '%s\n' "$argument" >> "$FXXKAI_ARG_LOG"
 done
 case "$FXXKAI_FAKE_MODE" in
-    cancel)
+    cancel|cancel-zh)
         exit 130
         ;;
-    pollution)
+    pollution|pollution-zh)
         printf '%s\n%s' 'echo this-is-ui' "cd '$FXXKAI_TARGET'"
         exit 0
         ;;
@@ -250,6 +262,35 @@ fn wrappers_evaluate_nothing_on_cancel_or_stdout_pollution() {
             "cancel",
         );
         assert_eq!(cancelled.status.code(), Some(130));
+        assert_eq!(
+            PathBuf::from(fs::read_to_string(root.join("result.txt")).unwrap().trim()),
+            root.join("start")
+        );
+
+        let cancelled_chinese = shell_command(
+            &executable,
+            shell_kind,
+            runtime_code(shell_kind),
+            &root,
+            "cancel-zh",
+        );
+        assert_eq!(cancelled_chinese.status.code(), Some(130));
+        assert_eq!(
+            PathBuf::from(fs::read_to_string(root.join("result.txt")).unwrap().trim()),
+            root.join("start")
+        );
+
+        let polluted_chinese = shell_command(
+            &executable,
+            shell_kind,
+            runtime_code(shell_kind),
+            &root,
+            "pollution-zh",
+        );
+        assert_eq!(polluted_chinese.status.code(), Some(125));
+        assert!(
+            String::from_utf8_lossy(&polluted_chinese.stderr).contains("已拒绝无效的 Shell 操作")
+        );
         assert_eq!(
             PathBuf::from(fs::read_to_string(root.join("result.txt")).unwrap().trim()),
             root.join("start")
