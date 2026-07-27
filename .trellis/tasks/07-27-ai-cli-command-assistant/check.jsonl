@@ -1,0 +1,7 @@
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "Project quality expectations to apply during the final implementation audit."}
+{"file": ".trellis/spec/backend/cli-command-assistant.md", "reason": "Executable contract for command signatures, validation, safety policy, shell mutation, and required assertions."}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "Error-path guidance for model, configuration, shell, provider, and cancellation failures."}
+{"file": ".trellis/spec/backend/logging-guidelines.md", "reason": "Logging and redaction guidance for API credentials, captured output, and debug events."}
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "Cross-layer verification checklist for shell context through candidate execution."}
+{"file": ".trellis/tasks/07-27-ai-cli-command-assistant/research/local-rule-engines.md", "reason": "Source of rule-engine safety invariants and required positive/negative/risk test coverage."}
+{"file": ".trellis/tasks/07-27-ai-cli-command-assistant/research/model-api.md", "reason": "Source of model-contract, credential, structured-output, and provider-failure checks."}
