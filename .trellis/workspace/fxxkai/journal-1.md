@@ -26,3 +26,24 @@ Implemented and verified a mise-managed Rust CLI that fixes failed commands with
 ### Status
 
 [OK] **Completed**
+
+
+## Session 2: Chinese CLI localization
+
+**Date**: 2026-07-28
+**Task**: Chinese CLI localization
+**Branch**: `main`
+
+### Summary
+
+Added complete English and Simplified Chinese CLI localization, deterministic locale precedence, selection-style high-risk confirmations, localized AI explanations and Shell guards, bilingual documentation, concurrency-safe request buffers, and full regression coverage.
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `148c6e3` | (see git log) |
+
+### Status
+
+[OK] **Completed**
