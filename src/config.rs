@@ -1042,6 +1042,34 @@ mod tests {
     }
 
     #[test]
+    fn redaction_respects_token_delimiters_and_label_boundaries() {
+        let delimited = concat!(
+            "single='ghp_1234567890abcdef'\n",
+            "double=\"xoxb-1234567890\"\n",
+            "parenthesized=(glpat-1234567890)\n",
+            "piped=sk-test-example|cat\n",
+        );
+        assert_eq!(
+            redact_sensitive(delimited, &[]),
+            concat!(
+                "single='[REDACTED]'\n",
+                "double=\"[REDACTED]\"\n",
+                "parenthesized=([REDACTED])\n",
+                "piped=[REDACTED]|cat\n",
+            )
+        );
+
+        let near_misses = concat!(
+            "my_api_key_hint=public\n",
+            "passwordless: enabled\n",
+            "authorization-info: safe\n",
+            "x-api-keynote: safe\n",
+            "https://user@example.test/path\n",
+        );
+        assert_eq!(redact_sensitive(near_misses, &[]), near_misses);
+    }
+
+    #[test]
     fn redaction_is_idempotent_and_preserves_trailing_newline_state() {
         let with_newline = "safe token documentation\nAuthorization: Bearer visible-credential\n";
         let once = redact_sensitive(with_newline, &[]);
