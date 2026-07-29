@@ -164,6 +164,26 @@ names remain collision-safe across concurrent requests; every completed or
 failed request removes its buffer. HTTP is allowed only for loopback
 development endpoints.
 
+### Sensitive context redaction
+
+`config::redact_sensitive` is the single redaction boundary for model context
+and provider diagnostics. Callers supply exact secrets; the redactor then:
+
+- removes recognized credential headers (`Authorization`,
+  `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `X-API-Key`, and `API-Key`)
+  by replacing the complete line;
+- replaces complete assignment lines for API keys, access/auth tokens,
+  passwords, secrets, client secrets, and private keys;
+- replaces complete lines containing `user:password@host` URL authorities;
+- replaces bounded OpenAI, GitHub, GitLab, Slack, AWS access-key, and JWT-like
+  token shapes while preserving non-sensitive text on the line.
+
+Matching is case-insensitive where labels are involved, deterministic, and
+idempotent. It must preserve line order and the input's trailing-newline state.
+Generic prose containing words such as “token” or “secret”, short examples,
+and ordinary dotted versions are not sufficient signals. Do not add
+environment scanning, unbounded entropy detection, or a second redaction path.
+
 ### Shell and output
 
 - Generated Bash, Zsh, and Fish functions capture the prior status before any
@@ -232,7 +252,8 @@ Assertion points:
   settings, and complete English/Chinese semantic rendering.
 - `src/ai.rs` and `tests/ai_http.rs`: strict decoding, one-time capability
   fallback, redirect rejection, timeout, concurrent request-buffer allocation,
-  cleanup, and credential containment.
+  cleanup, and credential containment across intent, failed-command, output,
+  and provider-diagnostic fields.
 - `src/rules.rs`: positive, negative, quoting, chain, output-required, and risk
   cases for every rule.
 - `src/shell.rs` and `tests/shell_smoke.rs`: syntax, status/history capture,

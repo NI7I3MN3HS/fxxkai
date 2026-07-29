@@ -274,9 +274,11 @@ exit status, shell/OS, home-redacted working directory, relevant executable
 matches, package manager, and bounded redacted error output.
 
 It does not send the full environment, complete shell history, arbitrary file
-content, or a directory listing. API keys, authorization-like lines, common
-secret labels, and key-shaped tokens are redacted from diagnostics and model
-context. Logging is off by default.
+content, or a directory listing. Recognized credential headers, secret
+assignments, credential-bearing URLs, and bounded OpenAI, GitHub, GitLab,
+Slack, AWS, and JWT-like token shapes are redacted from diagnostics and model
+context. Credential-bearing lines are removed as a whole; ordinary prose and
+short token examples remain visible. Logging is off by default.
 
 The model is asked to write candidate explanations and refusal reasons in the
 effective interaction language. Command source text is explicitly kept

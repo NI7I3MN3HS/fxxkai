@@ -721,22 +721,7 @@ pub fn redact_sensitive(input: &str, exact_secrets: &[&str]) -> String {
     }
     let mut redacted_lines = Vec::new();
     for line in output.lines() {
-        let lower = line.to_ascii_lowercase();
-        let has_sensitive_label = [
-            "api_key",
-            "api key",
-            "authorization:",
-            "password=",
-            "password:",
-            "secret=",
-            "secret:",
-            "token=",
-            "token:",
-            "bearer ",
-        ]
-        .iter()
-        .any(|marker| lower.contains(marker));
-        if has_sensitive_label {
+        if contains_sensitive_line_signal(line) {
             redacted_lines.push("[REDACTED SENSITIVE LINE]".to_owned());
         } else {
             redacted_lines.push(redact_key_like_tokens(line));
@@ -749,30 +734,145 @@ pub fn redact_sensitive(input: &str, exact_secrets: &[&str]) -> String {
     result
 }
 
+fn contains_sensitive_line_signal(line: &str) -> bool {
+    const CREDENTIAL_HEADERS: &[&str] = &[
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "set-cookie",
+        "x-api-key",
+        "api-key",
+    ];
+    const SECRET_ASSIGNMENTS: &[&str] = &[
+        "api_key",
+        "apikey",
+        "access_token",
+        "auth_token",
+        "password",
+        "passwd",
+        "secret",
+        "client_secret",
+        "private_key",
+    ];
+
+    let lower = line.to_ascii_lowercase();
+    contains_labeled_separator(&lower, CREDENTIAL_HEADERS, b":")
+        || contains_labeled_separator(&lower, SECRET_ASSIGNMENTS, b"=:")
+        || contains_credential_url(line)
+}
+
+fn contains_labeled_separator(line: &str, labels: &[&str], separators: &[u8]) -> bool {
+    labels.iter().any(|label| {
+        line.match_indices(label).any(|(start, matched)| {
+            let has_left_boundary = start == 0 || {
+                let byte = line.as_bytes()[start - 1];
+                !byte.is_ascii_alphanumeric() && !matches!(byte, b'_' | b'-')
+            };
+            if !has_left_boundary {
+                return false;
+            }
+
+            line[start + matched.len()..]
+                .trim_start_matches(char::is_whitespace)
+                .as_bytes()
+                .first()
+                .is_some_and(|byte| separators.contains(byte))
+        })
+    })
+}
+
+fn contains_credential_url(line: &str) -> bool {
+    let mut remainder = line;
+    while let Some(scheme_end) = remainder.find("://") {
+        let after_scheme = &remainder[scheme_end + 3..];
+        let authority_end = after_scheme
+            .find(|character: char| {
+                character.is_whitespace()
+                    || matches!(character, '/' | '?' | '#' | '"' | '\'' | ')' | ']')
+            })
+            .unwrap_or(after_scheme.len());
+        let authority = &after_scheme[..authority_end];
+        if let Some(at) = authority.rfind('@') {
+            let user_info = &authority[..at];
+            if user_info
+                .split_once(':')
+                .is_some_and(|(user, password)| !user.is_empty() && !password.is_empty())
+            {
+                return true;
+            }
+        }
+        remainder = &after_scheme[authority_end..];
+    }
+    false
+}
+
 fn redact_key_like_tokens(line: &str) -> String {
     let mut output = String::new();
-    let mut remainder = line;
-    loop {
-        let Some(index) = remainder.find("sk-") else {
-            output.push_str(remainder);
-            break;
-        };
-        output.push_str(&remainder[..index]);
-        let candidate = &remainder[index..];
-        let end = candidate
-            .find(|character: char| {
-                character.is_whitespace() || matches!(character, '"' | '\'' | ',' | ';' | ')' | ']')
-            })
-            .unwrap_or(candidate.len());
-        if end >= 8 {
-            output.push_str("[REDACTED]");
-            remainder = &candidate[end..];
-        } else {
-            output.push_str("sk-");
-            remainder = &candidate[3..];
+    let mut token_start = None;
+    let mut copied_through = 0;
+
+    for (index, character) in line
+        .char_indices()
+        .chain(std::iter::once((line.len(), '\0')))
+    {
+        if character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.') {
+            token_start.get_or_insert(index);
+            continue;
+        }
+        if let Some(start) = token_start.take() {
+            let candidate = &line[start..index];
+            if is_provider_token(candidate) {
+                output.push_str(&line[copied_through..start]);
+                output.push_str("[REDACTED]");
+                copied_through = index;
+            }
         }
     }
+    output.push_str(&line[copied_through..]);
     output
+}
+
+fn is_provider_token(candidate: &str) -> bool {
+    let has_prefix = |prefix: &str, minimum_length: usize| {
+        candidate.starts_with(prefix)
+            && candidate.len() >= minimum_length
+            && candidate[prefix.len()..]
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    };
+
+    has_prefix("sk-", 8)
+        || ["ghp_", "gho_", "ghu_", "ghs_", "ghr_"]
+            .iter()
+            .any(|prefix| has_prefix(prefix, 12))
+        || has_prefix("glpat-", 12)
+        || ["xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-"]
+            .iter()
+            .any(|prefix| has_prefix(prefix, 12))
+        || ((candidate.starts_with("AKIA") || candidate.starts_with("ASIA"))
+            && candidate.len() == 20
+            && candidate
+                .bytes()
+                .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit()))
+        || is_jwt_like_token(candidate)
+}
+
+fn is_jwt_like_token(candidate: &str) -> bool {
+    if !candidate.starts_with("eyJ") || candidate.len() < 24 {
+        return false;
+    }
+    let mut segments = candidate.split('.');
+    let valid_segment = |segment: &str| {
+        segment.len() >= 4
+            && segment
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    };
+    matches!(
+        (segments.next(), segments.next(), segments.next(), segments.next()),
+        (Some(first), Some(second), Some(third), None)
+            if valid_segment(first) && valid_segment(second) && valid_segment(third)
+    )
 }
 
 #[cfg(test)]
@@ -832,6 +932,133 @@ mod tests {
         assert!(!value.contains("secret-value"));
         assert!(!value.contains("sk-test-example"));
         assert!(value.contains("safe line"));
+    }
+
+    #[test]
+    fn redaction_replaces_recognized_credential_lines_without_hiding_normal_prose() {
+        let input = concat!(
+            "token budget and secret sauce are ordinary prose\n",
+            "Authorization: Bearer visible-credential\n",
+            "pRoXy-AuThOrIzAtIoN: Basic visible-credential\n",
+            "Cookie: session=visible-credential\n",
+            "export API_KEY = visible-credential\n",
+            "client_secret: visible-credential\n",
+            "curl https://user:visible-password@example.test/private\n",
+            "safe final line\n",
+        );
+
+        assert_eq!(
+            redact_sensitive(input, &[]),
+            concat!(
+                "token budget and secret sauce are ordinary prose\n",
+                "[REDACTED SENSITIVE LINE]\n",
+                "[REDACTED SENSITIVE LINE]\n",
+                "[REDACTED SENSITIVE LINE]\n",
+                "[REDACTED SENSITIVE LINE]\n",
+                "[REDACTED SENSITIVE LINE]\n",
+                "[REDACTED SENSITIVE LINE]\n",
+                "safe final line\n",
+            )
+        );
+    }
+
+    #[test]
+    fn redaction_covers_every_documented_header_and_assignment_label() {
+        for header in [
+            "Authorization",
+            "Proxy-Authorization",
+            "Cookie",
+            "Set-Cookie",
+            "X-API-Key",
+            "API-Key",
+        ] {
+            assert_eq!(
+                redact_sensitive(&format!("{header}: visible-credential"), &[]),
+                "[REDACTED SENSITIVE LINE]"
+            );
+        }
+        for label in [
+            "api_key",
+            "apikey",
+            "access_token",
+            "auth_token",
+            "password",
+            "passwd",
+            "secret",
+            "client_secret",
+            "private_key",
+        ] {
+            assert_eq!(
+                redact_sensitive(&format!("export {label} = visible-credential"), &[]),
+                "[REDACTED SENSITIVE LINE]"
+            );
+            assert_eq!(
+                redact_sensitive(&format!("{label}: visible-credential"), &[]),
+                "[REDACTED SENSITIVE LINE]"
+            );
+        }
+    }
+
+    #[test]
+    fn redaction_replaces_bounded_provider_tokens_and_preserves_short_examples() {
+        let input = concat!(
+            "openai=sk-test-example, ",
+            "github=ghp_1234567890abcdef; ",
+            "gitlab=glpat-1234567890; ",
+            "slack=xoxb-1234567890; ",
+            "aws=AKIA1234567890ABCDEF; ",
+            "jwt=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature1234\n",
+            "examples sk-test and ghp_demo stay visible\n",
+        );
+
+        assert_eq!(
+            redact_sensitive(input, &[]),
+            concat!(
+                "openai=[REDACTED], ",
+                "github=[REDACTED]; ",
+                "gitlab=[REDACTED]; ",
+                "slack=[REDACTED]; ",
+                "aws=[REDACTED]; ",
+                "jwt=[REDACTED]\n",
+                "examples sk-test and ghp_demo stay visible\n",
+            )
+        );
+    }
+
+    #[test]
+    fn redaction_covers_documented_provider_prefix_variants() {
+        for prefix in ["ghp_", "gho_", "ghu_", "ghs_", "ghr_"] {
+            let token = format!("{prefix}1234567890abcdef");
+            assert_eq!(redact_sensitive(&token, &[]), "[REDACTED]");
+        }
+        for prefix in ["xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-"] {
+            let token = format!("{prefix}1234567890");
+            assert_eq!(redact_sensitive(&token, &[]), "[REDACTED]");
+        }
+        for prefix in ["AKIA", "ASIA"] {
+            let token = format!("{prefix}1234567890ABCDEF");
+            assert_eq!(redact_sensitive(&token, &[]), "[REDACTED]");
+        }
+    }
+
+    #[test]
+    fn redaction_is_idempotent_and_preserves_trailing_newline_state() {
+        let with_newline = "safe token documentation\nAuthorization: Bearer visible-credential\n";
+        let once = redact_sensitive(with_newline, &[]);
+        assert_eq!(redact_sensitive(&once, &[]), once);
+        assert!(once.ends_with('\n'));
+
+        let safe_without_newline = concat!(
+            "safe secret documentation\n",
+            "passwordless mode with my_password_hint=true\n",
+            "https://user@example.test/path uses no embedded password\n",
+            "release 1.2.3"
+        );
+        assert_eq!(
+            redact_sensitive(safe_without_newline, &[]),
+            safe_without_newline
+        );
+        assert!(!redact_sensitive(safe_without_newline, &[]).ends_with('\n'));
     }
 
     #[test]

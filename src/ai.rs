@@ -774,6 +774,31 @@ mod tests {
     }
 
     #[test]
+    fn serialized_requests_redact_secrets_from_every_user_context_field() {
+        let config = Config::defaults(PathBuf::from("/tmp/config"));
+        let mut generate = context(ShellKind::Bash);
+        generate.mode = InvocationMode::Generate {
+            intent: "deploy with glpat-1234567890".to_owned(),
+        };
+        generate.output = Some("request used ghp_1234567890abcdef".to_owned());
+        let generate_request = build_request(&config, &generate, true, Language::En);
+
+        assert!(!generate_request.contains("glpat-1234567890"));
+        assert!(!generate_request.contains("ghp_1234567890abcdef"));
+
+        let mut fix = context(ShellKind::Bash);
+        fix.mode = InvocationMode::FixPrevious;
+        fix.previous_command =
+            Some("curl -H 'X-API-Key: visible-command-secret' example.test".to_owned());
+        fix.output = Some("Cookie: session=visible-output-secret".to_owned());
+        let fix_request = build_request(&config, &fix, true, Language::En);
+
+        assert!(!fix_request.contains("visible-command-secret"));
+        assert!(!fix_request.contains("visible-output-secret"));
+        assert!(fix_request.contains("[REDACTED"));
+    }
+
+    #[test]
     fn request_uses_selected_explanation_language_without_changing_schema() {
         let config = Config::defaults(PathBuf::from("/tmp/config"));
         let request = build_request(&config, &context(ShellKind::Bash), false, Language::ZhCn);
