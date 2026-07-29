@@ -92,6 +92,12 @@ ordinary argument positions are not reinterpreted as executables.
 A local candidate qualifies only when the unique top result clears the
 confidence threshold and winner margin in `src/candidate.rs`.
 
+The risk classifier is a deep module rooted at `src/risk/mod.rs`. Its public
+interface remains `classify`, `RiskAssessment`, and `RiskReason`; shell
+tokenization and category matching live in private `lexer` and `rules`
+submodules. Callers and behavioral tests use the public interface rather than
+depending on the internal token representation.
+
 Every required confirmation is an explicit confirm/cancel interaction whose
 default is cancel. High-risk AI candidates receive two separate interactions,
 with the second rendered as the final high-risk warning. Confirmation never

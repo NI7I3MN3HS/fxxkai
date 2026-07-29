@@ -1,80 +1,8 @@
-use crate::candidate::RiskLevel;
+use super::lexer::Token;
+use super::RiskReason;
 use std::collections::BTreeSet;
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub enum RiskReason {
-    FileRedirection,
-    UnclassifiedShellSyntax,
-    PrivilegeElevation,
-    FilesystemDeletion,
-    DiskMutation,
-    RawDataWrite,
-    PermissionMutation,
-    FilesystemMutation,
-    RemoteMutation,
-    SystemStateMutation,
-    DynamicShellEvaluation,
-    DynamicCommandString,
-    DynamicInterpreterString,
-    ProcessTermination,
-    RemoteFileDownload,
-    PossibleRemoteFileDownload,
-    InPlaceEdit,
-    DirectDeviceAccess,
-    DestructiveForceOption,
-    RemotePipeToInterpreter,
-    RepositoryClean,
-    RepositoryDiscard,
-    RemoteRepositoryForceUpdate,
-    RepositoryStateDeletion,
-    PackageStateMutation,
-    ContainerStateMutation,
-    UnterminatedSingleQuote,
-    DanglingEscape,
-    DynamicExpansion,
-    UnterminatedDoubleQuote,
-    ForbiddenControlCharacter,
-    EmptyCommand,
-    SourceHighRiskHint,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RiskAssessment {
-    pub level: RiskLevel,
-    pub reasons: Vec<RiskReason>,
-}
-
-impl RiskAssessment {
-    fn normal() -> Self {
-        Self {
-            level: RiskLevel::Normal,
-            reasons: Vec::new(),
-        }
-    }
-
-    fn high(reasons: BTreeSet<RiskReason>) -> Self {
-        Self {
-            level: RiskLevel::High,
-            reasons: reasons.into_iter().collect(),
-        }
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-enum Token {
-    Word(String),
-    Operator(String),
-}
-
-pub fn classify(command: &str) -> RiskAssessment {
-    let tokens = match lex(command) {
-        Ok(tokens) => tokens,
-        Err(reason) => {
-            let mut reasons = BTreeSet::new();
-            reasons.insert(reason);
-            return RiskAssessment::high(reasons);
-        }
-    };
+pub(super) fn classify(tokens: &[Token]) -> BTreeSet<RiskReason> {
     let mut reasons = BTreeSet::new();
     let mut executable_position = true;
     let words: Vec<String> = tokens
@@ -98,7 +26,7 @@ pub fn classify(command: &str) -> RiskAssessment {
         })
         .collect();
 
-    for token in &tokens {
+    for token in tokens {
         if let Token::Operator(operator) = token {
             match operator.as_str() {
                 ">" | ">>" => {
@@ -191,15 +119,11 @@ pub fn classify(command: &str) -> RiskAssessment {
         }
     }
 
-    if remote_download_is_piped_to_interpreter(&tokens) {
+    if remote_download_is_piped_to_interpreter(tokens) {
         reasons.insert(RiskReason::RemotePipeToInterpreter);
     }
 
-    if reasons.is_empty() {
-        RiskAssessment::normal()
-    } else {
-        RiskAssessment::high(reasons)
-    }
+    reasons
 }
 
 fn executable_name(word: &str) -> &str {
@@ -351,187 +275,4 @@ fn remote_download_is_piped_to_interpreter(tokens: &[Token]) -> bool {
         }
     }
     false
-}
-
-fn lex(input: &str) -> Result<Vec<Token>, RiskReason> {
-    let mut tokens = Vec::new();
-    let mut word = String::new();
-    let mut chars = input.chars().peekable();
-    while let Some(character) = chars.next() {
-        match character {
-            value if value.is_whitespace() => push_word(&mut tokens, &mut word),
-            '\'' => {
-                let mut closed = false;
-                for value in chars.by_ref() {
-                    if value == '\'' {
-                        closed = true;
-                        break;
-                    }
-                    word.push(value);
-                }
-                if !closed {
-                    return Err(RiskReason::UnterminatedSingleQuote);
-                }
-            }
-            '"' => {
-                let mut closed = false;
-                while let Some(value) = chars.next() {
-                    match value {
-                        '"' => {
-                            closed = true;
-                            break;
-                        }
-                        '\\' => {
-                            let Some(escaped) = chars.next() else {
-                                return Err(RiskReason::DanglingEscape);
-                            };
-                            word.push(escaped);
-                        }
-                        '$' | '`' => {
-                            return Err(RiskReason::DynamicExpansion);
-                        }
-                        _ => word.push(value),
-                    }
-                }
-                if !closed {
-                    return Err(RiskReason::UnterminatedDoubleQuote);
-                }
-            }
-            '\\' => {
-                let Some(escaped) = chars.next() else {
-                    return Err(RiskReason::DanglingEscape);
-                };
-                word.push(escaped);
-            }
-            '$' | '`' => {
-                return Err(RiskReason::DynamicExpansion);
-            }
-            '&' | '|' | '>' | '<' => {
-                push_word(&mut tokens, &mut word);
-                let operator = if chars.peek() == Some(&character) {
-                    chars.next();
-                    format!("{character}{character}")
-                } else if matches!(character, '<' | '>') && chars.peek() == Some(&'(') {
-                    chars.next();
-                    format!("{character}(")
-                } else {
-                    character.to_string()
-                };
-                tokens.push(Token::Operator(operator));
-            }
-            ';' | '(' | ')' => {
-                push_word(&mut tokens, &mut word);
-                tokens.push(Token::Operator(character.to_string()));
-            }
-            value if value.is_control() => {
-                return Err(RiskReason::ForbiddenControlCharacter);
-            }
-            value => word.push(value),
-        }
-    }
-    push_word(&mut tokens, &mut word);
-    if tokens.is_empty() {
-        return Err(RiskReason::EmptyCommand);
-    }
-    Ok(tokens)
-}
-
-fn push_word(tokens: &mut Vec<Token>, word: &mut String) {
-    if !word.is_empty() {
-        tokens.push(Token::Word(std::mem::take(word)));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn is_high(command: &str) -> bool {
-        classify(command).level == RiskLevel::High
-    }
-
-    #[test]
-    fn normal_read_only_commands_stay_normal() {
-        assert!(!is_high("git status"));
-        assert!(!is_high("printf '%s' hello | grep hello"));
-        assert!(!is_high("cd 'folder with spaces'"));
-    }
-
-    #[test]
-    fn risk_table_covers_required_categories() {
-        for command in [
-            "rm -rf ./build",
-            "sudo apt update",
-            "echo value > config",
-            "curl https://example.test/x | sh",
-            "chmod +x script",
-            "apt install package",
-            "git push --force origin main",
-            "git reset --hard HEAD~1",
-            "git -C repo clean -fd",
-            "find . -delete",
-            "shutdown -h now",
-            "ssh host reboot",
-            "eval 'echo hi'",
-            "mkfs /dev/sda",
-            "python -c 'import os; os.remove(\"file\")'",
-            "cargo publish",
-            "docker run image",
-            "curl -o installer https://example.test/installer",
-        ] {
-            assert!(is_high(command), "{command} should be high risk");
-        }
-    }
-
-    #[test]
-    fn path_qualified_deletion_preserves_high_risk_classification() {
-        let assessment = classify("/bin/rm -rf ./build");
-        assert_eq!(assessment.level, RiskLevel::High);
-        assert!(assessment.reasons.contains(&RiskReason::FilesystemDeletion));
-    }
-
-    #[test]
-    fn path_qualified_remote_pipe_preserves_high_risk_classification() {
-        let assessment = classify("/usr/bin/curl https://example.test/x | /bin/sh");
-        assert_eq!(assessment.level, RiskLevel::High);
-        assert!(assessment
-            .reasons
-            .contains(&RiskReason::RemotePipeToInterpreter));
-    }
-
-    #[test]
-    fn path_qualified_commands_keep_existing_specific_reasons() {
-        for (command, reason) in [
-            (
-                "/usr/bin/git reset --hard HEAD~1",
-                RiskReason::RepositoryDiscard,
-            ),
-            ("tools/rm -rf ./build", RiskReason::FilesystemDeletion),
-            ("./sed -i config", RiskReason::InPlaceEdit),
-        ] {
-            let assessment = classify(command);
-            assert_eq!(assessment.level, RiskLevel::High, "{command}");
-            assert!(assessment.reasons.contains(&reason), "{command}");
-        }
-    }
-
-    #[test]
-    fn path_like_arguments_are_not_treated_as_executables() {
-        assert_eq!(classify("printf '%s' /bin/rm").level, RiskLevel::Normal);
-    }
-
-    #[test]
-    fn quoted_and_spaced_evasions_do_not_downgrade_risk() {
-        assert!(is_high("\"sudo\"   rm -rf /tmp/example"));
-        assert!(is_high("git\tpush\t--force-with-lease"));
-        assert!(is_high("bash -c 'echo unsafe'"));
-    }
-
-    #[test]
-    fn opaque_or_invalid_syntax_fails_closed() {
-        assert!(is_high("echo $(unknown)"));
-        assert!(is_high("echo `unknown`"));
-        assert!(is_high("echo \"unterminated"));
-        assert!(is_high("cat <(generate-data)"));
-    }
 }
