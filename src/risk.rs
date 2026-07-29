@@ -76,11 +76,25 @@ pub fn classify(command: &str) -> RiskAssessment {
         }
     };
     let mut reasons = BTreeSet::new();
+    let mut executable_position = true;
     let words: Vec<String> = tokens
         .iter()
         .filter_map(|token| match token {
-            Token::Word(word) => Some(word.to_ascii_lowercase()),
-            Token::Operator(_) => None,
+            Token::Word(word) => {
+                let value = if executable_position {
+                    executable_name(word)
+                } else {
+                    word
+                };
+                executable_position = false;
+                Some(value.to_ascii_lowercase())
+            }
+            Token::Operator(operator) => {
+                if matches!(operator.as_str(), "|" | "||" | "&&" | ";" | "&" | "(") {
+                    executable_position = true;
+                }
+                None
+            }
         })
         .collect();
 
@@ -186,6 +200,24 @@ pub fn classify(command: &str) -> RiskAssessment {
     } else {
         RiskAssessment::high(reasons)
     }
+}
+
+fn executable_name(word: &str) -> &str {
+    word.rsplit('/')
+        .find(|part| !part.is_empty())
+        .unwrap_or(word)
+}
+
+fn first_command_is(segment: &[String], expected: &[&str]) -> bool {
+    segment
+        .first()
+        .map(|word| {
+            let executable = executable_name(word);
+            expected
+                .iter()
+                .any(|candidate| executable.eq_ignore_ascii_case(candidate))
+        })
+        .unwrap_or(false)
 }
 
 fn classify_git(words: &[String], reasons: &mut BTreeSet<RiskReason>) {
@@ -300,11 +332,7 @@ fn remote_download_is_piped_to_interpreter(tokens: &[Token]) -> bool {
         match token {
             Token::Word(word) => segment.push(word.to_ascii_lowercase()),
             Token::Operator(operator) if operator == "|" => {
-                if segment
-                    .first()
-                    .map(|word| matches!(word.as_str(), "curl" | "wget" | "fetch"))
-                    .unwrap_or(false)
-                {
+                if first_command_is(&segment, &["curl", "wget", "fetch"]) {
                     saw_remote = true;
                 }
                 segment.clear();
@@ -312,15 +340,12 @@ fn remote_download_is_piped_to_interpreter(tokens: &[Token]) -> bool {
             Token::Operator(_) => segment.clear(),
         }
         if saw_remote
-            && segment
-                .first()
-                .map(|word| {
-                    matches!(
-                        word.as_str(),
-                        "sh" | "bash" | "zsh" | "fish" | "python" | "python3" | "perl" | "ruby"
-                    )
-                })
-                .unwrap_or(false)
+            && first_command_is(
+                &segment,
+                &[
+                    "sh", "bash", "zsh", "fish", "python", "python3", "perl", "ruby",
+                ],
+            )
         {
             return true;
         }
@@ -456,6 +481,43 @@ mod tests {
         ] {
             assert!(is_high(command), "{command} should be high risk");
         }
+    }
+
+    #[test]
+    fn path_qualified_deletion_preserves_high_risk_classification() {
+        let assessment = classify("/bin/rm -rf ./build");
+        assert_eq!(assessment.level, RiskLevel::High);
+        assert!(assessment.reasons.contains(&RiskReason::FilesystemDeletion));
+    }
+
+    #[test]
+    fn path_qualified_remote_pipe_preserves_high_risk_classification() {
+        let assessment = classify("/usr/bin/curl https://example.test/x | /bin/sh");
+        assert_eq!(assessment.level, RiskLevel::High);
+        assert!(assessment
+            .reasons
+            .contains(&RiskReason::RemotePipeToInterpreter));
+    }
+
+    #[test]
+    fn path_qualified_commands_keep_existing_specific_reasons() {
+        for (command, reason) in [
+            (
+                "/usr/bin/git reset --hard HEAD~1",
+                RiskReason::RepositoryDiscard,
+            ),
+            ("tools/rm -rf ./build", RiskReason::FilesystemDeletion),
+            ("./sed -i config", RiskReason::InPlaceEdit),
+        ] {
+            let assessment = classify(command);
+            assert_eq!(assessment.level, RiskLevel::High, "{command}");
+            assert!(assessment.reasons.contains(&reason), "{command}");
+        }
+    }
+
+    #[test]
+    fn path_like_arguments_are_not_treated_as_executables() {
+        assert_eq!(classify("printf '%s' /bin/rm").level, RiskLevel::Normal);
     }
 
     #[test]

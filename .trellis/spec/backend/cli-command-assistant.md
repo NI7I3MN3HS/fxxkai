@@ -80,6 +80,9 @@ generation mode; the complete ordered argument sequence is the intent.
 
 `CommandCandidate` is the single typed candidate contract. Risk is the maximum
 of the source hint and the local classifier; model output cannot lower it.
+At the start of each shell command segment, risk matching treats an absolute or
+relative executable path by its final path component. Path-like tokens in
+ordinary argument positions are not reinterpreted as executables.
 
 | Source | Normal risk | High risk |
 | --- | ---: | ---: |
