@@ -76,6 +76,14 @@ CommandContext {
 No arguments to `fuck` select fix mode. One or more arguments select AI
 generation mode; the complete ordered argument sequence is the intent.
 
+Context collection is mode-aware. Fix mode enumerates the bounded executable
+inventory because local typo rules and relevant-executable projection consume
+it. Generate mode leaves `available_executables` empty and checks only the
+known package-manager names directly on PATH, preserving the preference order
+`brew`, `apt`, `apt-get`, `dnf`, `yum`, `pacman`, `apk`. It must not enumerate
+PATH directory contents. Generate request serialization remains unchanged
+because it already projects only the selected package manager.
+
 ### Candidate and policy
 
 `CommandCandidate` is the single typed candidate contract. Risk is the maximum

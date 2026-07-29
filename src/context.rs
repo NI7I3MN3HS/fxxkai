@@ -1,8 +1,11 @@
 use std::collections::BTreeSet;
 use std::env;
+use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+const PACKAGE_MANAGERS: [&str; 7] = ["brew", "apt", "apt-get", "dnf", "yum", "pacman", "apk"];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum InvocationMode {
@@ -128,8 +131,8 @@ impl CommandContext {
             None => env::current_dir()
                 .map_err(|error| format!("cannot determine current directory: {error}"))?,
         };
-        let available_executables = discover_executables();
-        let package_manager = detect_package_manager(&available_executables);
+        let path = env::var_os("PATH");
+        let (available_executables, package_manager) = discover_for_mode(&mode, path.as_deref());
         Ok(Self {
             mode,
             previous_command,
@@ -149,7 +152,18 @@ impl CommandContext {
     }
 }
 
-fn discover_executables() -> Vec<String> {
+fn discover_for_mode(mode: &InvocationMode, path: Option<&OsStr>) -> (Vec<String>, Option<String>) {
+    match mode {
+        InvocationMode::FixPrevious => {
+            let available_executables = discover_executables(path);
+            let package_manager = detect_package_manager(&available_executables);
+            (available_executables, package_manager)
+        }
+        InvocationMode::Generate { .. } => (Vec::new(), detect_package_manager_on_path(path)),
+    }
+}
+
+fn discover_executables(path: Option<&OsStr>) -> Vec<String> {
     let mut commands = BTreeSet::new();
     for builtin in [
         "cd", "command", "echo", "export", "false", "printf", "pwd", "set", "test", "true", "unset",
@@ -157,7 +171,7 @@ fn discover_executables() -> Vec<String> {
         commands.insert(builtin.to_owned());
     }
 
-    let Some(path) = env::var_os("PATH") else {
+    let Some(path) = path else {
         return commands.into_iter().collect();
     };
 
@@ -199,7 +213,7 @@ fn is_executable_file(path: &Path) -> bool {
 }
 
 fn detect_package_manager(commands: &[String]) -> Option<String> {
-    for candidate in ["brew", "apt", "apt-get", "dnf", "yum", "pacman", "apk"] {
+    for candidate in PACKAGE_MANAGERS {
         if commands
             .binary_search_by(|command| command.as_str().cmp(candidate))
             .is_ok()
@@ -208,6 +222,18 @@ fn detect_package_manager(commands: &[String]) -> Option<String> {
         }
     }
     None
+}
+
+fn detect_package_manager_on_path(path: Option<&OsStr>) -> Option<String> {
+    let directories = env::split_paths(path?).take(128).collect::<Vec<_>>();
+    PACKAGE_MANAGERS
+        .into_iter()
+        .find(|candidate| {
+            directories
+                .iter()
+                .any(|directory| is_executable_file(&directory.join(candidate)))
+        })
+        .map(str::to_owned)
 }
 
 pub fn redact_home(path: &Path) -> String {
@@ -230,6 +256,27 @@ pub fn redact_home(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[cfg(unix)]
+    fn temporary_directory(name: &str) -> PathBuf {
+        env::temp_dir().join(format!(
+            "fxxkai-context-test-{}-{}-{name}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    #[cfg(unix)]
+    fn write_executable(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+
+        fs::write(path, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
 
     #[test]
     fn shell_names_are_strict() {
@@ -241,5 +288,66 @@ mod tests {
     fn output_source_has_stable_wire_names() {
         assert_eq!(OutputSource::ExplicitStdin.as_str(), "explicit_stdin");
         assert_eq!(OutputSource::Unavailable.as_str(), "unavailable");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn targeted_package_manager_detection_preserves_preference_and_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temporary_directory("package-managers");
+        let apt_directory = root.join("apt-first");
+        let brew_directory = root.join("brew-second");
+        fs::create_dir_all(&apt_directory).unwrap();
+        fs::create_dir_all(&brew_directory).unwrap();
+        write_executable(&apt_directory.join("apt"));
+        write_executable(&brew_directory.join("brew"));
+        let path = env::join_paths([&apt_directory, &brew_directory]).unwrap();
+
+        assert_eq!(
+            detect_package_manager_on_path(Some(path.as_os_str())),
+            Some("brew".to_owned())
+        );
+
+        fs::set_permissions(
+            brew_directory.join("brew"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        assert_eq!(
+            detect_package_manager_on_path(Some(path.as_os_str())),
+            Some("apt".to_owned())
+        );
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discovery_is_mode_aware_without_changing_fix_inventory() {
+        let root = temporary_directory("mode-aware");
+        let bin = root.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        write_executable(&bin.join("brew"));
+        write_executable(&bin.join("custom-tool"));
+        let path = env::join_paths([&bin]).unwrap();
+
+        let (generate_executables, generate_manager) = discover_for_mode(
+            &InvocationMode::Generate {
+                intent: "install a package".to_owned(),
+            },
+            Some(path.as_os_str()),
+        );
+        assert!(generate_executables.is_empty());
+        assert_eq!(generate_manager, Some("brew".to_owned()));
+
+        let (fix_executables, fix_manager) =
+            discover_for_mode(&InvocationMode::FixPrevious, Some(path.as_os_str()));
+        assert!(fix_executables
+            .binary_search(&"custom-tool".to_owned())
+            .is_ok());
+        assert_eq!(fix_manager, Some("brew".to_owned()));
+
+        fs::remove_dir_all(root).unwrap();
     }
 }

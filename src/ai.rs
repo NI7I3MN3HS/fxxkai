@@ -774,6 +774,19 @@ mod tests {
     }
 
     #[test]
+    fn generate_request_is_unchanged_without_full_executable_inventory() {
+        let config = Config::defaults(PathBuf::from("/tmp/config"));
+        let populated = context(ShellKind::Bash);
+        let mut targeted = populated.clone();
+        targeted.available_executables.clear();
+
+        assert_eq!(
+            build_request(&config, &targeted, true, Language::En),
+            build_request(&config, &populated, true, Language::En)
+        );
+    }
+
+    #[test]
     fn request_uses_selected_explanation_language_without_changing_schema() {
         let config = Config::defaults(PathBuf::from("/tmp/config"));
         let request = build_request(&config, &context(ShellKind::Bash), false, Language::ZhCn);
