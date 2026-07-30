@@ -47,3 +47,24 @@ Added complete English and Simplified Chinese CLI localization, deterministic lo
 ### Status
 
 [OK] **Completed**
+
+
+## Session 3: Adaptive correction engine and distribution integration
+
+**Date**: 2026-07-30
+**Task**: Adaptive correction engine and distribution integration
+**Branch**: `main`
+
+### Summary
+
+Implemented deterministic per-CLI capability discovery, bounded Usage/help/Fish providers, strict cache and probe safety, eight generic correction operators, configuration/doctor/uninstall integration, bilingual documentation, and the previously authorized cargo-dist distribution scaffold; independent review and full local gates passed without publishing.
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `1af7ecd` | (see git log) |
+
+### Status
+
+[OK] **Completed**
