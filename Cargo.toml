@@ -4,8 +4,19 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.97.1"
 description = "A local-first, AI-assisted shell command corrector and generator"
+authors = ["NI7I3MN3HS"]
+homepage = "https://github.com/NI7I3MN3HS/fxxkai"
 repository = "https://github.com/NI7I3MN3HS/fxxkai"
+license = "MIT OR Apache-2.0"
+readme = "README.md"
 publish = false
+
+[package.metadata.dist]
+dist = true
+# Keep dist's generated shell installer as a release asset, but do not let
+# dist advertise its checksum-skipping stock macOS command. The custom host
+# job publishes CHANGELOG.md's verified bootstrap and Homebrew instructions.
+display = false
 
 [lib]
 name = "fxxkai"
@@ -15,7 +26,17 @@ path = "src/lib.rs"
 name = "fxxkai"
 path = "src/main.rs"
 
+[dependencies]
+# KDL v2 parser for local Usage specifications. kdl 6.7.x is Apache-2.0
+# licensed and has MSRV 1.95, below this package's Rust 1.97.1 floor.
+kdl = { version = "6.7.1", default-features = false }
+
 [profile.release]
 lto = true
 codegen-units = 1
 strip = true
+
+# The profile generated and maintained by dist.
+[profile.dist]
+inherits = "release"
+lto = "thin"

@@ -1,11 +1,12 @@
+use crate::adaptive::AdaptiveSettings;
 use crate::ai::{AiError, AiProvider};
 use crate::candidate::{qualified_local_candidate, CandidateSource, CommandCandidate, RiskLevel};
 use crate::context::{CommandContext, InvocationMode};
 use crate::i18n::{Message, Translator};
+use crate::local;
 use crate::policy::policy_for;
 use crate::protocol::AuthorizedAction;
 use crate::risk::{self, RiskReason};
-use crate::rules;
 use crate::ui::{UiError, UserInterface};
 use std::fmt;
 
@@ -13,6 +14,7 @@ pub struct Workflow<'a, P, U> {
     provider: &'a P,
     ui: &'a mut U,
     translator: Translator,
+    adaptive_settings: AdaptiveSettings,
 }
 
 impl<'a, P, U> Workflow<'a, P, U>
@@ -25,10 +27,28 @@ where
     }
 
     pub fn with_translator(provider: &'a P, ui: &'a mut U, translator: Translator) -> Self {
+        Self::with_translator_and_adaptive(
+            provider,
+            ui,
+            translator,
+            AdaptiveSettings {
+                enabled: false,
+                completions: false,
+            },
+        )
+    }
+
+    pub fn with_translator_and_adaptive(
+        provider: &'a P,
+        ui: &'a mut U,
+        translator: Translator,
+        adaptive_settings: AdaptiveSettings,
+    ) -> Self {
         Self {
             provider,
             ui,
             translator,
+            adaptive_settings,
         }
     }
 
@@ -79,7 +99,7 @@ where
             ));
         }
 
-        let local = rules::evaluate_with_translator(context, self.translator);
+        let local = local::evaluate(context, self.translator, self.adaptive_settings);
         if let Some(candidate) = qualified_local_candidate(&local).cloned() {
             return self.authorize(vec![candidate]);
         }
@@ -117,10 +137,11 @@ where
         })?;
         let policy = policy_for(&candidate.source, candidate.risk);
         if policy.may_auto_execute {
-            if let CandidateSource::LocalRule(rule) = &candidate.source {
+            if let CandidateSource::Local(source) = &candidate.source {
                 eprintln!(
                     "{}",
-                    self.translator.message(Message::ApplyingLocalRule(rule))
+                    self.translator
+                        .message(Message::ApplyingLocalRule(source.identifier()))
                 );
             }
         }
@@ -264,7 +285,7 @@ mod tests {
             shell: ShellKind::Bash,
             os: OsFamily::Linux,
             package_manager: None,
-            available_executables: vec!["git".to_owned(), "gti".to_owned()],
+            available_executables: vec!["git".to_owned()],
         }
     }
 
@@ -286,7 +307,7 @@ mod tests {
         };
         let mut ui = FakeUi::default();
         let action = Workflow::new(&provider, &mut ui)
-            .run(&fix_context("git git status", None))
+            .run(&fix_context("gti status", None))
             .unwrap();
         assert_eq!(action.command(), "git status");
         assert_eq!(provider.calls.get(), 0);

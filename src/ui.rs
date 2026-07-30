@@ -23,6 +23,11 @@ impl TerminalUi {
     pub fn new(translator: Translator) -> Self {
         Self { translator }
     }
+
+    pub fn confirm_management(&mut self, message: &str) -> Result<bool, UiError> {
+        let answer = prompt(message)?;
+        Ok(is_affirmative(&answer))
+    }
 }
 
 impl Default for TerminalUi {

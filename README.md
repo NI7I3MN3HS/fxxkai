@@ -7,10 +7,16 @@ command or turns a natural-language request into a reviewable command. The
 compiled management binary is named `fxxkai`; installing its shell integration
 creates the public `fuck` function.
 
-The MVP supports macOS and Linux with Bash, Zsh, and Fish.
+The MVP supports macOS and Linux on x86_64 and arm64, with Bash, Zsh, and Fish.
 
-> This repository does not currently grant an open-source license. The owner
-> has intentionally deferred license selection and package publication.
+> **Publication status:** the distribution machinery is being verified locally.
+> There is no public GitHub Release or Homebrew Tap yet. The no-Rust curl and
+> Homebrew commands below are the planned public interface and will work only
+> after an explicitly authorized release. Until then, use
+> [Build from source](#build-from-source-contributors).
+
+The project is licensed under either MIT or Apache-2.0 at your option. See
+[`LICENSE-MIT`](LICENSE-MIT) and [`LICENSE-APACHE`](LICENSE-APACHE).
 
 ## How it behaves
 
@@ -40,8 +46,8 @@ risk.
 | Unique, qualified local rule | Executes without a prompt | One risk confirmation |
 | AI | One execution confirmation | Two separate confirmations; the second is the final high-risk warning |
 
-This is the fixed `0/1/1/2` confirmation matrix (local normal, AI normal,
-local high, AI high).
+This is the fixed `0/1/1/2` confirmation matrix (local normal, AI normal, local
+high, AI high).
 
 Candidate selection, when several AI candidates are returned, is separate from
 execution confirmation. Every confirmation is a confirm/cancel choice with
@@ -52,31 +58,84 @@ action channel empty.
 This classification reduces accidental execution; it is not a sandbox or a
 proof that a command is safe.
 
-## Prerequisites and build
+## Install without Rust (publication pending)
 
-- [mise](https://mise.jdx.dev/) for the pinned Rust toolchain
-- `curl` at runtime for OpenAI-compatible HTTPS requests
-- Bash, Zsh, or Fish
-- `tmux` only if its optional output provider is enabled
+These planned binary installation paths require neither Rust, Cargo, nor mise.
+They require a supported macOS/Linux host, `curl`, and either `sha256sum` or
+`shasum`. They are shown now so the locally tested release interface can be
+reviewed; the URLs and Tap do not become available until the first public
+release.
+
+### Verified curl installer
+
+After publication, install the latest stable release with:
 
 ```sh
-mise trust
-mise install
-mise exec -- cargo build --release
-install -m 755 target/release/fxxkai ~/.local/bin/fxxkai
+curl --disable --proto '=https' --proto-redir '=https' --tlsv1.2 \
+  --location --fail --silent --show-error \
+  https://github.com/NI7I3MN3HS/fxxkai/releases/latest/download/fxxkai-bootstrap.sh |
+  sh
 ```
 
-Ensure `~/.local/bin` is on `PATH`, then verify:
+Pin an exact stable version by setting an exact `vX.Y.Z` value on the `sh`
+process:
 
 ```sh
+curl --disable --proto '=https' --proto-redir '=https' --tlsv1.2 \
+  --location --fail --silent --show-error \
+  https://github.com/NI7I3MN3HS/fxxkai/releases/latest/download/fxxkai-bootstrap.sh |
+  FXXKAI_VERSION=v0.1.0 sh
+```
+
+The default destination is the user-writable `~/.local/bin`. Override it
+without `sudo` when necessary:
+
+```sh
+curl --disable --proto '=https' --proto-redir '=https' --tlsv1.2 \
+  --location --fail --silent --show-error \
+  https://github.com/NI7I3MN3HS/fxxkai/releases/latest/download/fxxkai-bootstrap.sh |
+  FXXKAI_INSTALL_DIR="$HOME/bin" sh
+```
+
+Update a curl installation by rerunning the same verified latest-release
+command. The bootstrap downloads the generated installer to a private
+temporary directory, requires SHA-256 verification, installs atomically, and
+cleans temporary files on success or failure. It does not edit `PATH` or any
+shell startup file.
+
+### Homebrew
+
+After the public Tap exists, install the stable formula on macOS or Linux:
+
+```sh
+brew install NI7I3MN3HS/tap/fxxkai
+```
+
+Update it through Homebrew:
+
+```sh
+brew upgrade fxxkai
+```
+
+Stable releases update the formula; prereleases do not.
+
+### PATH and verification
+
+If the installer reports that its destination is not on `PATH`, add that exact
+directory for the current session. For the default curl destination:
+
+```sh
+export PATH="$HOME/.local/bin:$PATH"
+fxxkai --version
 fxxkai doctor
 ```
 
-The Rust package deliberately has no third-party crate dependencies.
+Persist the `PATH` change in the startup file you own only after reviewing it.
+The installer deliberately leaves that choice to you.
 
-## Shell setup
+### Shell integration
 
-Inspect the generated integration without changing any files:
+Inspect all generated integrations without changing any files:
 
 ```sh
 fxxkai init bash
@@ -84,34 +143,98 @@ fxxkai init zsh
 fxxkai init fish
 ```
 
-Enable it automatically:
+Install the integration for the shell you use:
 
 ```sh
+fxxkai shell install bash
 fxxkai shell install zsh
-exec zsh
+fxxkai shell install fish
 ```
 
-Replace `zsh` with `bash` or `fish`. Managed installation uses:
+Start a new shell after installation. Managed locations are:
 
-- Bash: `~/.bash_profile` on macOS, `~/.bashrc` on Linux
-- Zsh: `~/.zshrc`
+- Bash: `~/.bash_profile` on macOS and `~/.bashrc` on Linux;
+- Zsh: `~/.zshrc`;
 - Fish: `$XDG_CONFIG_HOME/fish/conf.d/fxxkai.fish`, or the equivalent under
-  `~/.config`
+  `~/.config`.
 
-Bash and Zsh changes use an exact managed block and create a timestamped backup
-before modifying an existing file. Fish uses one exact, tool-owned `conf.d`
-file. Installation is idempotent and refuses an existing `fuck` function,
-alias, edited block, or conflicting Fish file.
+Bash and Zsh use an exact managed block and create a timestamped backup before
+changing an existing file. Fish uses one exact, tool-owned `conf.d` file.
+Installation is idempotent and refuses an existing `fuck` function, alias,
+edited block, or conflicting Fish file.
 
-Remove only fxxkai-managed content:
+To remove only one managed shell integration while keeping fxxkai installed:
 
 ```sh
 fxxkai shell uninstall zsh
 ```
 
-Uninstall also creates a backup before changing an existing startup file. If
-managed content was edited, automated removal fails closed and asks for manual
-review.
+Replace `zsh` with `bash` or `fish`. Removal also backs up an existing startup
+file and fails closed if managed content was edited.
+
+### Clean uninstall
+
+For a supported curl or Homebrew installation, run the clean uninstall while
+the `fxxkai` executable is still present:
+
+```sh
+fxxkai uninstall
+```
+
+The command first preflights all managed Bash, Zsh, and Fish integration,
+installation receipts, configuration, the marker-proven capability cache, and
+the recognized package or executable. It previews exact actions and asks once
+for confirmation, with cancel as the default. The default removes:
+
+- exact fxxkai-managed shell integration;
+- the recognized channel-owned executable or Homebrew package;
+- the exact cargo-dist installation receipt;
+- `$XDG_CACHE_HOME/fxxkai/capabilities-v1` (or the `~/.cache` fallback) only
+  when its owner marker and entries validate;
+- the configuration file, including any API key stored in it.
+
+Keep the configuration and stored key for a later reinstall with:
+
+```sh
+fxxkai uninstall --keep-config
+```
+
+`--keep-config` still removes the disposable capability cache. Cache symlinks,
+unknown entries, an invalid marker, or a snapshot changed after preview make
+the whole uninstall fail closed.
+
+Shell backups and unrelated files are always retained. For Homebrew,
+`fxxkai uninstall` is the clean path because it removes fxxkai-owned state
+before invoking Homebrew. This command removes only the package and leaves
+configuration and shell integration behind:
+
+```sh
+brew uninstall fxxkai
+```
+
+### Installation and uninstall troubleshooting
+
+- **The release URL returns 404 or Homebrew cannot find the Tap:** publication
+  is still pending. Build from source; do not substitute an unreviewed URL.
+- **`fxxkai: command not found`:** add the exact reported installation
+  directory to `PATH`, open a new shell, then run `fxxkai doctor`.
+- **No checksum verifier is available:** install a package that provides
+  `sha256sum`, or use the `shasum` included with supported macOS systems. The
+  bootstrap refuses to install when neither verifier is present and refuses a
+  checksum mismatch.
+- **The platform is rejected:** public archives cover macOS and Linux on
+  x86_64 and arm64 only.
+- **Clean uninstall reports an unsupported channel or receipt mismatch:** a
+  copied binary, source build, missing or mismatched receipt, or ambiguous
+  executable is never self-deleted. Use `fxxkai shell uninstall` for each
+  installed shell, inspect the reported paths, and remove the binary manually
+  only after confirming ownership.
+- **Clean uninstall reports edited content, a symlink, or an unknown file:**
+  preflight fails before mutation. Review or restore the exact managed state
+  and retry; never remove a broad fxxkai directory without inspecting it.
+- **A later uninstall step fails:** fxxkai attempts to restore changes made in
+  that run and reports exact recovery paths if rollback is incomplete.
+  Timestamped shell backups are not deleted.
 
 ## Configuration
 
@@ -155,6 +278,8 @@ model = "your-provider-model"
 structured_output = "auto"
 timeout_seconds = 30
 ai_enabled = true
+adaptive_enabled = true
+adaptive_completions = true
 tmux_capture = false
 max_output_bytes = 16384
 max_output_lines = 200
@@ -168,6 +293,8 @@ fxxkai config set model your-model
 fxxkai config set base_url https://provider.example/v1
 fxxkai config set structured_output auto
 fxxkai config set ai_enabled false
+fxxkai config set adaptive_enabled false
+fxxkai config set adaptive_completions false
 fxxkai config set language zh-CN
 ```
 
@@ -179,6 +306,8 @@ Dedicated environment overrides are:
 - `FXXKAI_STRUCTURED_OUTPUT`
 - `FXXKAI_TIMEOUT_SECONDS`
 - `FXXKAI_AI_ENABLED`
+- `FXXKAI_ADAPTIVE_ENABLED`
+- `FXXKAI_ADAPTIVE_COMPLETIONS`
 - `FXXKAI_TMUX_CAPTURE`
 - `FXXKAI_LANG`
 
@@ -196,12 +325,10 @@ resolved in this order:
 6. English fallback
 
 With `auto`, normalized Chinese locales such as `zh_CN.UTF-8` select
-Simplified Chinese; all other, missing, or unrecognized locales select
-English. Invalid explicit `FXXKAI_LANG` or config values are reported as
-errors instead of silently falling through. `fxxkai config show` reports
-`language`, `effective_language`, and `language_source`, and `fxxkai doctor`
-reports the configured preference, effective language, and source. A language
-changed with `config set` applies on the next invocation.
+Simplified Chinese; all other, missing, or unrecognized locales select English.
+Invalid explicit environment or config values are errors. `fxxkai config show`
+and `fxxkai doctor` report the configured preference, effective language, and
+source.
 
 Secret-bearing configuration must be owner-only (`0600`) on Unix. Plain HTTP
 endpoints are rejected except for loopback development servers. Redirects are
@@ -220,13 +347,13 @@ error.
 
 The shell function captures the previous status before running another command
 and obtains the previous command from shell history. Human-readable UI goes to
-the terminal/stderr. After all required confirmations, binary stdout contains
-exactly one validated, single-line action; the wrapper evaluates that action in
-the current shell so `cd`, `export`, functions, and aliases can affect the
+the terminal or stderr. After all required confirmations, binary stdout
+contains exactly one validated, single-line action. The wrapper evaluates it
+in the current shell so `cd`, `export`, functions, and aliases can affect the
 parent session.
 
-The wrapper rejects empty, multiline, or carriage-return-polluted stdout even
-if a faulty binary reports success.
+The wrapper rejects empty, multiline, control-character-polluted stdout even if
+a faulty binary reports success.
 
 Error output is optional and bounded. Sources are tried in this order:
 
@@ -249,34 +376,65 @@ A pane can include unrelated sensitive text, so this provider is disabled by
 default. Provider failures become “output unavailable”; they never trigger a
 replay.
 
-## Local rules
+## Adaptive local correction
 
-The initial, original rule set covers:
+Failed simple commands first pass through the reviewed semantic rules and a
+version-aware adaptive engine. For only the executable involved in the failed
+command, the engine tries a valid local cache, Usage KDL v2, then bounded
+conventional `--help`. It can mechanically correct executable, subcommand, and
+option typos, option placement, missing separators, grammar-valid duplicate
+tokens, validated emitted recommendations, and contextual arguments.
+
+Manifests are keyed by executable identity and locale under
+`$XDG_CACHE_HOME/fxxkai/capabilities-v1` or
+`~/.cache/fxxkai/capabilities-v1`. Cwd-specific results are never cached.
+Discovery uses fixed argv, null stdin, controlled environment, and strict
+deadline/output bounds. Failure or ambiguity simply continues to the existing
+AI fallback once.
+
+Bash and Zsh use static Usage/help evidence. When the failed invocation came
+from Fish and static evidence has no qualified winner, Fish may evaluate
+`complete -C` for that one command line. Like pressing Tab, this can execute
+completion code installed on the machine. It is bounded, receives no fxxkai
+credential variables, is never persisted, and can be disabled independently
+with `adaptive_completions = false`.
+
+Set `adaptive_enabled = false` (or
+`FXXKAI_ADAPTIVE_ENABLED=false`) for the global rollback to the reviewed-rule
+plus AI path. `adaptive_completions = false` keeps static adaptive discovery
+while disabling dynamic Fish evaluation.
+
+### Retained reviewed rules
+
+The semantic rule set retained alongside the adaptive engine covers:
 
 - executable and Git subcommand typos;
-- Git’s missing-upstream recommendation;
+- Git's missing-upstream recommendation;
 - nearby `cd` target typos and an explicit create-then-enter alternative;
-- duplicated command tokens;
 - selected package-manager permission failures;
 - a local program missing its executable bit;
 - bounded exact suggestions emitted by Git, Cargo, Docker, apt, and npm.
 
 Rules skip command substitutions, unsupported quoting, and complex command
 chains rather than rewriting uncertain input. Output-dependent rules declare
-that requirement centrally.
+that requirement centrally. Explanations use the current interaction language;
+command text, qualification, ranking, and risk classification do not change
+with language.
 
 ## AI and privacy boundaries
 
 The adapter targets OpenAI-compatible Chat Completions and uses your own
-provider credential (BYOK). It sends only a
-minimized projection: the active mode, requested intent or failed command,
-exit status, shell/OS, home-redacted working directory, relevant executable
-matches, package manager, and bounded redacted error output.
+provider credential (BYOK). It sends only a minimized projection: the active
+mode, requested intent or failed command, exit status, shell/OS, home-redacted
+working directory, relevant executable matches, package manager, and bounded
+redacted error output.
 
 It does not send the full environment, complete shell history, arbitrary file
 content, or a directory listing. API keys, authorization-like lines, common
 secret labels, and key-shaped tokens are redacted from diagnostics and model
-context. Logging is off by default.
+context. Discovered Usage/help manifests, completion results, cache contents,
+and raw local paths are not added to AI requests. Capability discovery itself
+does not initiate network requests. Logging is off by default.
 
 The model is asked to write candidate explanations and refusal reasons in the
 effective interaction language. Command source text is explicitly kept
@@ -296,9 +454,9 @@ Responses must be strict JSON with this application-owned shape:
 }
 ```
 
-Prose, fenced code, refusals, truncation, unknown fields, too many candidates,
-oversized fields, control characters, multiline commands, and shell-incompatible
-syntax are non-executable failures.
+Prose, fenced code, refusals, truncation, unknown fields, duplicate fields, too
+many candidates, oversized fields, control characters, multiline commands,
+and shell-incompatible syntax are non-executable failures.
 
 ## Diagnostics
 
@@ -313,25 +471,117 @@ Doctor checks:
 - installed, absent, conflicting, or edited integration state;
 - configuration validity and redacted credential presence;
 - configured preference, effective interaction language, and its source;
+- adaptive/completion setting values and whether they came from defaults,
+  config, or environment;
+- availability of Usage, conventional-help, and Fish completion providers;
+- a home/XDG-redacted capability-cache path and valid/invalid/temporary counts;
 - availability of an enabled optional tmux provider.
 
-## Development
+## Build from source (contributors)
 
-The project toolchain is pinned in [`mise.toml`](mise.toml).
+Source builds require the standard Rust toolchain defined by
+`rust-version` in [`Cargo.toml`](Cargo.toml), plus runtime `curl`. Rustup is one
+way to install Rust; mise is not required.
 
 ```sh
-mise install
-mise exec -- cargo fmt --all -- --check
-mise exec -- cargo clippy --all-targets --all-features -- -D warnings
-mise exec -- cargo test --all
+cargo build --release
+install -d "$HOME/.local/bin"
+install -m 755 target/release/fxxkai "$HOME/.local/bin/fxxkai"
+```
+
+Ensure the destination is on `PATH`, run `fxxkai doctor`, and install the
+desired shell integration explicitly.
+
+A source build or manually copied binary has no supported distribution receipt,
+so `fxxkai uninstall` deliberately refuses to guess that it owns the
+executable. Remove managed integrations with `fxxkai shell uninstall`, then
+delete the binary manually after checking its exact path.
+
+### Development checks
+
+The contributor baseline uses standard Cargo commands:
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test --all
 git diff --check
 ```
 
-The test suite includes table-driven policy/risk tests, every local rule,
-credential/config permissions, strict response decoding, loopback mock HTTP
-servers, managed startup-file round trips, and real-shell smoke tests for every
-installed Bash/Zsh/Fish binary. Environment-unavailable shells are reported as
-skipped.
+When Bash, Zsh, and Fish are installed, also syntax-check the generated
+integration:
+
+```sh
+cargo run --quiet -- init bash | bash -n
+cargo run --quiet -- init zsh | zsh -n
+cargo run --quiet -- init fish | fish -n
+```
+
+The runtime has one focused parser dependency: `kdl` 6.7.x with default
+features disabled, used only for local Usage KDL v2. It is Apache-2.0 licensed
+and its Rust 1.95 MSRV is below this package's Rust 1.97.1 floor. The strict
+in-tree JSON parser remains the cache and AI protocol boundary. Tests cover the
+execution policy, local/adaptive rules, configuration and credential
+permissions, localization, strict response decoding, loopback HTTP transport,
+managed startup-file round trips, clean uninstall, and real installed-shell
+smoke paths where those shells are available.
+
+[`mise.toml`](mise.toml) is only an optional maintainer-local convenience for
+installing the pinned Rust version and running the same Cargo checks:
+
+```sh
+mise install
+mise run check
+```
+
+Contributors and CI do not require mise.
+
+## Maintainer release candidate and publication
+
+### Local release-candidate gate
+
+This repository pins `dist` 0.32.0. Before any public action:
+
+1. update the Cargo version and `CHANGELOG.md` together;
+2. run the standard Cargo, generated-shell, POSIX bootstrap-installer, and
+   clean-uninstall test suites;
+3. verify generated release files and review the non-secret plan:
+
+   ```sh
+   dist generate --check
+   dist plan
+   ```
+
+4. build every target available to the local or CI builders;
+5. inspect archive membership, both license files, individual SHA-256 values,
+   unified `sha256.sum`, generated installer verification, and Homebrew formula
+   metadata;
+6. record unavailable physical-platform checks and stop without pushing a
+   branch or tag, creating a GitHub Release or Tap, storing a secret, or
+   publishing a formula.
+
+The local gate may prepare files but is intentionally non-publishing.
+
+### Deferred publication
+
+Publication is a separate task requiring fresh authorization. Its runbook is:
+
+1. push the reviewed implementation branch and pass non-release CI;
+2. create the public `NI7I3MN3HS/homebrew-tap`;
+3. configure `HOMEBREW_TAP_TOKEN` with a fine-grained credential restricted to
+   writing that Tap, without exposing it in source or logs;
+4. confirm the release commit, Cargo version, and changelog, then create the
+   annotated immutable tag `vX.Y.Z`;
+5. push the tag once and let the generated workflow publish the GitHub Release,
+   attestations, assets, and stable Homebrew formula;
+6. inspect all four platform archives, installers, checksums, licenses, release
+   notes, attestations, and formula, then run no-Rust curl and Homebrew lifecycle
+   smoke tests on available hosts.
+
+A failed workflow may be rerun only for the same immutable commit. Fix a
+product or artifact defect with a new patch release; never move a published
+tag or replace a published asset. Prerelease tags may create GitHub
+prereleases, but they must not update the stable Homebrew formula.
 
 ## Architecture
 
@@ -342,7 +592,8 @@ skipped.
 - `i18n`: locale resolution and the English/Simplified Chinese catalog
 - `ui`, `protocol`, `workflow`: rendering, confirmation, and action
   authorization
-- `shell`, `cli`: parent-shell adapters and management commands
+- `shell`, `cli`, `uninstall`: parent-shell adapters, management commands, and
+  fail-closed clean removal
 
 The core workflow depends on AI and UI traits, so tests can prove call counts,
 cancellation, and action-channel invariants without executing a candidate.

@@ -1,7 +1,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+static CLI_PROCESS_LOCK: Mutex<()> = Mutex::new(());
 
 fn temporary_directory(name: &str) -> PathBuf {
     let nonce = SystemTime::now()
@@ -21,6 +24,7 @@ fn run(root: &Path, arguments: &[&str]) -> Output {
 }
 
 fn run_language(root: &Path, arguments: &[&str], language: &str) -> Output {
+    let _guard = CLI_PROCESS_LOCK.lock().unwrap();
     Command::new(env!("CARGO_BIN_EXE_fxxkai"))
         .args(arguments)
         .current_dir(root)
@@ -48,7 +52,7 @@ fn qualified_local_fix_uses_stdout_only_for_the_exact_action() {
             "--exit-code",
             "1",
             "--command",
-            "git git status",
+            "gti status",
         ],
     );
     assert!(output.status.success());
@@ -159,12 +163,16 @@ fn chinese_help_config_and_doctor_are_localized() {
     assert!(show_stdout.contains("language: auto"));
     assert!(show_stdout.contains("effective_language: zh-CN"));
     assert!(show_stdout.contains("language_source: FXXKAI_LANG"));
+    assert!(show_stdout.contains("adaptive_enabled: true"));
+    assert!(show_stdout.contains("adaptive_completions: true"));
 
     let doctor = run_language(&root, &["doctor"], "zh-CN");
     let doctor_stdout = String::from_utf8(doctor.stdout).unwrap();
     assert!(doctor_stdout.contains("语言设置：auto"));
     assert!(doctor_stdout.contains("当前语言：zh-CN"));
     assert!(doctor_stdout.contains("配置有效"));
+    assert!(doctor_stdout.contains("自适应引擎"));
+    assert!(doctor_stdout.contains("能力缓存"));
     assert!(!doctor_stdout.contains("configuration is valid"));
     fs::remove_dir_all(root).unwrap();
 }
@@ -180,7 +188,7 @@ fn chinese_action_protocol_matches_english_byte_for_byte() {
         "--exit-code",
         "1",
         "--command",
-        "git git status",
+        "gti status",
     ];
 
     let english = run_language(&english_root, &arguments, "en");
@@ -255,6 +263,38 @@ fn invalid_explicit_language_is_reported_in_best_effort_system_language() {
     fs::remove_dir_all(root).unwrap();
 }
 
+#[test]
+fn uninstall_usage_bypasses_malformed_owned_config() {
+    let root = temporary_directory("uninstall-malformed-config");
+    let config_dir = root.join("config/fxxkai");
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::write(
+        config_dir.join("config.toml"),
+        "malformed configuration that normal commands reject",
+    )
+    .unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_fxxkai"))
+        .args(["uninstall", "--unexpected"])
+        .current_dir(&root)
+        .env("HOME", &root)
+        .env("XDG_CONFIG_HOME", root.join("config"))
+        .env_remove("FXXKAI_LANG")
+        .env("LC_ALL", "C")
+        .env("LC_MESSAGES", "C")
+        .env("LANG", "C")
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("usage: fxxkai uninstall [--keep-config]"));
+    assert!(!error.contains("invalid config"));
+    assert!(config_dir.join("config.toml").exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[cfg(unix)]
 #[test]
 fn non_utf8_explicit_language_is_rejected_instead_of_ignored() {
@@ -319,5 +359,65 @@ fn chinese_shell_management_messages_are_localized() {
     let uninstall = run_language(&root, &["shell", "uninstall", "bash"], "zh-CN");
     assert!(uninstall.status.success());
     assert!(String::from_utf8_lossy(&uninstall.stdout).contains("bash 集成已卸载"));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn unknown_usage_cli_gets_an_adaptive_fix_and_respects_the_kill_switch() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = temporary_directory("adaptive-usage");
+    let bin = root.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let fixture = bin.join("fixture");
+    fs::write(
+        &fixture,
+        "#!/bin/sh\nif [ \"$1\" = --usage-spec ]; then\n  printf '%s\\n' 'cmd \"build\" effect=\"read\"'\n  exit 0\nfi\nexit 2\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fixture, fs::Permissions::from_mode(0o700)).unwrap();
+    let config_dir = root.join("config/fxxkai");
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::write(
+        config_dir.join("config.toml"),
+        "version = 1\nai_enabled = false\n",
+    )
+    .unwrap();
+    let path =
+        std::env::join_paths([bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")]).unwrap();
+    let invoke = |adaptive_enabled: &str| {
+        let _guard = CLI_PROCESS_LOCK.lock().unwrap();
+        Command::new(env!("CARGO_BIN_EXE_fxxkai"))
+            .args([
+                "fix",
+                "--shell",
+                "bash",
+                "--exit-code",
+                "1",
+                "--command",
+                "fixture biuld",
+            ])
+            .current_dir(&root)
+            .env("HOME", &root)
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .env("XDG_CACHE_HOME", root.join("cache"))
+            .env("PATH", &path)
+            .env("FXXKAI_LANG", "en")
+            .env("FXXKAI_ADAPTIVE_ENABLED", adaptive_enabled)
+            .env_remove("FXXKAI_API_KEY")
+            .output()
+            .unwrap()
+    };
+
+    let enabled = invoke("true");
+    assert!(enabled.status.success(), "{enabled:?}");
+    assert_eq!(enabled.stdout, b"fixture build");
+    assert!(String::from_utf8_lossy(&enabled.stderr).contains("adaptive"));
+
+    let disabled = invoke("false");
+    assert!(!disabled.status.success());
+    assert!(disabled.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&disabled.stderr).contains("AI is disabled"));
     fs::remove_dir_all(root).unwrap();
 }

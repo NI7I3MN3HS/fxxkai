@@ -21,6 +21,7 @@ Public management commands:
 ```text
 fxxkai init <bash|zsh|fish>
 fxxkai shell <install|uninstall> <bash|zsh|fish>
+fxxkai uninstall [--keep-config]
 fxxkai config <path|show|init|set|set-key|unset-key>
 fxxkai doctor
 ```
@@ -94,6 +95,57 @@ default is cancel. High-risk AI candidates receive two separate interactions,
 with the second rendered as the final high-risk warning. Confirmation never
 depends on entering or matching a fixed phrase.
 
+### Adaptive local engine
+
+`src/local.rs` performs one deterministic dedup/rank pass over reviewed rules
+and adaptive candidates. Fix mode invokes AI at most once, and only when that
+combined result is absent, ambiguous, or below the local qualification
+threshold.
+
+The adaptive path accepts one conservatively parsed simple command. It rejects
+shell operators, substitutions, malformed quoting, control characters, and
+unknown wrapper syntax. Discovery is lazy and local: probe only the failed
+executable, trying a fingerprint-valid cache, fixed-argv `--usage-spec`, then
+bounded conventional `--help`. Bash and Zsh stop at static evidence. Fish may
+evaluate fixed-source `complete -C` only when static evidence has no qualified
+winner; pass the failed line as argv, strip fxxkai credentials, enforce
+deadline/output limits, and never cache contextual results. A unique bounded
+Fish result may form an ephemeral manifest when the CLI exposes no usable
+Usage/help tree; it is valid only for that invocation and cwd.
+
+Every discovery/completion probe runs in its own process group with null stdin
+and bounded stdout/stderr. Timeout, overflow, non-zero failure, and normal
+completion terminate the whole group before returning so a descendant cannot
+retain a pipe and defeat the deadline. An incomplete cached command path is a
+hint, not a terminal result: discovery may upgrade it with validated detailed
+help. Nested dynamic Usage choices/includes/scripts mark the owning path
+incomplete and are never executed.
+
+Adaptive auto-eligible edits are limited to executable typo, subcommand typo,
+option typo, option placement, missing separator, grammar-validated duplicate
+token, validated emitted same-executable recommendation, and contextual
+argument. Every candidate must preserve the wrapper/executable target (except
+the bounded executable replacement), stay inside the mechanical edit budget,
+and validate introduced commands/options against complete grammar or unique
+contextual evidence. Moving a separated value-taking option always moves the
+option and its value as one span; never detach or reinterpret the value.
+Emitted recommendations must start at an accepted recommendation marker and
+must not come from negative or remote-example prose, even when the quoted
+command is otherwise grammar-valid. Usage `write`/`destructive` effects may
+raise a risk hint; `read`/`unknown` can never lower the source-agnostic risk
+classifier.
+
+Capability manifests live at
+`$XDG_CACHE_HOME/fxxkai/capabilities-v1` or the
+`~/.cache/fxxkai/capabilities-v1` fallback. The exact owner marker, private
+permissions, known entry names, non-symlink path, schema, executable/source
+fingerprints, locale, and bounds are required. Corruption is a miss, not
+authorization. A pre-existing cache root and every owned parent are validated
+for type, symlinks, and private permissions before creating or changing the
+owner marker; validation failure must be non-mutating. Usage/help/completion/
+cache data is never appended to AI requests, and discovery does not initiate
+network traffic.
+
 ### AI response
 
 ```json
@@ -129,6 +181,8 @@ model
 structured_output = auto | required | disabled
 timeout_seconds
 ai_enabled
+adaptive_enabled
+adaptive_completions
 tmux_capture
 max_output_bytes
 max_output_lines
@@ -144,6 +198,8 @@ FXXKAI_MODEL
 FXXKAI_STRUCTURED_OUTPUT
 FXXKAI_TIMEOUT_SECONDS
 FXXKAI_AI_ENABLED
+FXXKAI_ADAPTIVE_ENABLED
+FXXKAI_ADAPTIVE_COMPLETIONS
 FXXKAI_TMUX_CAPTURE
 FXXKAI_LANG
 ```
@@ -179,6 +235,24 @@ development endpoints.
 - Install/uninstall refuses startup-file symlinks and edited or malformed
   managed content. Uninstall removes only the exact managed block and preserves
   all unrelated bytes.
+- Clean uninstall plans Bash, Zsh, Fish, configuration, the pinned dist receipt,
+  the marker-proven capability cache, and the supported install channel before
+  mutation. It renders the exact owned paths, then requires one ordinary
+  confirm/cancel interaction whose default is cancel; this management
+  confirmation is separate from candidate execution policy and never writes
+  an authorized action to stdout.
+- `fxxkai uninstall` removes the exact owned configuration by default;
+  `--keep-config` preserves its bytes, permissions, and stored API key. A
+  malformed owned config remains removable because uninstall selects a
+  best-effort locale without loading config. The capability cache is removed
+  regardless of `--keep-config`. An unsafe/missing marker, unknown cache or app
+  entry, symlink, changed snapshot, receipt mismatch, copied/source/Cargo
+  executable, or Homebrew prefix mismatch fails closed before cleanup.
+- Curl self-removal requires the pinned `fxxkai-receipt.json` schema and an
+  exact canonical executable match. Homebrew removal directly spawns
+  `brew uninstall --formula fxxkai` with fixed argv and rolls back prior
+  application/shell changes if the package command fails. Shell backups are
+  always retained.
 
 ## 4. Validation & Error Matrix
 
@@ -193,9 +267,23 @@ development endpoints.
 | A required confirmation has no controlling TTY | Fail closed |
 | User cancels, enters an empty answer, or declines any confirmation | Return no action |
 | Output provider is unavailable | Continue without output; never replay |
+| Adaptive discovery/completion is unavailable, times out, is oversized, or malformed | Continue with reviewed rules and at most one AI fallback |
+| A probe descendant retains stdout/stderr after the direct child exits | Terminate the process group and return within the configured deadline |
+| A cached command path is incomplete | Reprobe only the needed validated path; never treat incompleteness as authority |
+| Usage contains nested dynamic choices, includes, mounts, or scripts | Mark the owning path incomplete; execute none of them |
+| Static discovery is absent but Fish returns one bounded unique completion | Build an invocation-only contextual manifest; never persist it |
+| Error prose negates a command or attributes it to a remote/example source | Reject it as emitted-command evidence |
+| Option placement would separate a value-taking option from its argument | Reject or move the pair atomically |
+| Adaptive result is ambiguous, low-confidence, outside edit budget, or grammar-invalid | Do not auto-authorize; use the normal fallback path |
+| `adaptive_enabled=false` | Skip discovery and retain reviewed-rule-plus-AI behavior |
+| `adaptive_completions=false` | Skip Fish evaluation while retaining static adaptive discovery |
+| A pre-existing cache root is a symlink, non-directory, or not owner-private | Fail without creating/changing its owner marker or entries |
 | `base_url` is non-HTTPS and not loopback | Reject configuration |
 | Endpoint contains credentials, whitespace, malformed host/port, query, or fragment | Reject configuration |
 | Shell startup path is a symlink or managed content is malformed | Refuse automated mutation |
+| Clean-uninstall confirmation is cancelled or has no controlling TTY | Remove nothing; return cancellation |
+| Any owned path is a symlink, changed after preview, or accompanied by an unknown app entry | Fail closed and roll back any prior mutation |
+| Dist receipt and current executable differ, or Homebrew prefix does not own the executable | Refuse binary/package removal with manual guidance |
 | Curl receives a redirect | Do not follow; do not forward credentials |
 
 ## 5. Good / Base / Bad Cases
@@ -206,8 +294,16 @@ development endpoints.
   emitted on stdout.
 - Base: error output is unavailable; command-only local rules still run and AI
   receives an explicit absent-output context.
+- Good: a completion-only Fish CLI returns one unique contextual subcommand;
+  the candidate is qualified for the current cwd without writing it to cache.
+- Base: cached root help is incomplete; only the failed validated subcommand
+  path is reprobed and upgraded.
 - Bad: an AI response contains `````sh``, an unknown field, or a newline in the
   command; decoding fails and stdout is empty.
+- Bad: `Do not run "tool delete"` or `remote suggests: tool delete` is present
+  in stderr; neither line becomes local emitted-command evidence.
+- Bad: an option-placement edit moves `--output` but leaves its following path
+  behind; the operator must instead move both spans or decline the edit.
 - Bad: `curl ... | sh`, `sudo`, deletion, overwrite, package mutation, dynamic
   evaluation, or unclassified syntax is treated as high risk.
 - Bad: install targets `~/.zshrc` through a symlink; no file is replaced.
@@ -235,9 +331,24 @@ Assertion points:
   cleanup, and credential containment.
 - `src/rules.rs`: positive, negative, quoting, chain, output-required, and risk
   cases for every rule.
+- `src/command.rs`, `src/capability.rs`, `src/discovery.rs`,
+  `src/completion.rs`, `src/adaptive.rs`, and `src/local.rs`: conservative
+  parsing, bounded manifests/probes, incomplete-cache upgrades, nested dynamic
+  Usage rejection, completion-only ephemeral manifests, all eight operators,
+  value-pair-preserving option placement, anchored emitted recommendations,
+  ambiguity, risk raising, and combined ranking.
+- `src/probe.rs`: null stdin, stripped credentials, output caps, direct-child
+  and descendant-held-pipe deadlines, and whole-process-group termination.
+- `src/cache.rs`: fingerprint invalidation, strict decoding, private ownership,
+  pre-mutation root/parent validation, marker/entry/symlink refusal, atomic
+  concurrency, and diagnostics.
 - `src/shell.rs` and `tests/shell_smoke.rs`: syntax, status/history capture,
   argument preservation, parent-shell `cd`, action status, stdout pollution,
   conflict detection, symlink refusal, and byte-preserving uninstall.
+- `src/uninstall.rs`: all-shell preflight, exact receipt/executable ownership,
+  cache marker/entry/symlink refusal and rollback, default config deletion,
+  `--keep-config`, fixed-argv Homebrew handling, snapshot revalidation, and
+  rollback.
 - `tests/cli_e2e.rs`: exact stdout action, missing credentials, no replay, and
   output-driven correction.
 
@@ -273,7 +384,7 @@ AuthorizedAction::new(candidate.command)?.write_stdout()?;
 ```
 
 ```text
-history/status -> optional non-destructive output -> local rules -> AI fallback
--> strict decode -> local risk -> exact confirmation policy -> action protocol
--> parent-shell eval
+history/status -> optional non-destructive output -> reviewed + adaptive local
+engine -> one AI fallback -> strict decode -> local risk -> exact confirmation
+policy -> action protocol -> parent-shell eval
 ```

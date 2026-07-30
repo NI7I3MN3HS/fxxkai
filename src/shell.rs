@@ -186,6 +186,91 @@ pub struct ShellChange {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ShellUninstallKind {
+    AlreadyAbsent,
+    RemoveManagedBlock,
+    RemoveOwnedFile,
+}
+
+#[derive(Clone, Debug)]
+pub struct ShellUninstallPlan {
+    shell: ShellKind,
+    path: PathBuf,
+    kind: ShellUninstallKind,
+    original: PathSnapshot,
+    replacement: Option<Vec<u8>>,
+    backup: Option<PathBuf>,
+}
+
+impl ShellUninstallPlan {
+    pub fn shell(&self) -> ShellKind {
+        self.shell
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn kind(&self) -> ShellUninstallKind {
+        self.kind
+    }
+
+    pub fn backup(&self) -> Option<&Path> {
+        self.backup.as_deref()
+    }
+
+    pub(crate) fn revalidate(&self) -> Result<(), ShellInstallError> {
+        ensure_snapshot(&self.path, &self.original)
+    }
+
+    pub(crate) fn apply(&self) -> Result<ShellChange, ShellInstallError> {
+        self.revalidate()?;
+        if self.kind == ShellUninstallKind::AlreadyAbsent {
+            return Ok(ShellChange {
+                kind: ChangeKind::AlreadyAbsent,
+                path: self.path.clone(),
+                backup: None,
+            });
+        }
+
+        let backup = self
+            .backup
+            .as_ref()
+            .expect("a mutating shell uninstall plan always has a backup");
+        create_backup_at(&self.path, backup)?;
+        self.revalidate()?;
+        match &self.replacement {
+            Some(content) => write_atomic(&self.path, content)?,
+            None => fs::remove_file(&self.path)
+                .map_err(|error| ShellInstallError::Io(self.path.clone(), error))?,
+        }
+        Ok(ShellChange {
+            kind: ChangeKind::Uninstalled,
+            path: self.path.clone(),
+            backup: Some(backup.clone()),
+        })
+    }
+
+    pub(crate) fn rollback(&self) -> Result<(), ShellInstallError> {
+        if self.kind == ShellUninstallKind::AlreadyAbsent {
+            return Ok(());
+        }
+        ensure_post_state(&self.path, self.replacement.as_deref())?;
+        let PathSnapshot::File {
+            content,
+            permissions,
+            ..
+        } = &self.original
+        else {
+            return Err(ShellInstallError::SnapshotChanged(self.path.clone()));
+        };
+        write_atomic(&self.path, content)?;
+        fs::set_permissions(&self.path, permissions.clone())
+            .map_err(|error| ShellInstallError::Io(self.path.clone(), error))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IntegrationState {
     Installed,
     Absent,
@@ -291,28 +376,45 @@ pub fn uninstall(
     shell: ShellKind,
     environment: &ShellEnvironment,
 ) -> Result<ShellChange, ShellInstallError> {
+    plan_uninstall(shell, environment)?.apply()
+}
+
+pub fn plan_uninstall(
+    shell: ShellKind,
+    environment: &ShellEnvironment,
+) -> Result<ShellUninstallPlan, ShellInstallError> {
     if shell == ShellKind::Fish {
-        return uninstall_fish(environment);
+        return plan_uninstall_fish(environment);
     }
     let path = environment.startup_path(shell);
-    refuse_symlink(&path)?;
-    if !path.exists() {
-        return Ok(ShellChange {
-            kind: ChangeKind::AlreadyAbsent,
+    let original = capture_snapshot(&path)?;
+    let PathSnapshot::File { content, .. } = &original else {
+        return Ok(ShellUninstallPlan {
+            shell,
             path,
             backup: None,
+            kind: ShellUninstallKind::AlreadyAbsent,
+            original,
+            replacement: None,
         });
-    }
-    let content =
-        fs::read_to_string(&path).map_err(|error| ShellInstallError::Io(path.clone(), error))?;
-    if !contains_any_marker(&content) {
-        return Ok(ShellChange {
-            kind: ChangeKind::AlreadyAbsent,
+    };
+    let content = std::str::from_utf8(content).map_err(|error| {
+        ShellInstallError::Io(
+            path.clone(),
+            io::Error::new(io::ErrorKind::InvalidData, error),
+        )
+    })?;
+    if !contains_any_marker(content) {
+        return Ok(ShellUninstallPlan {
+            shell,
             path,
             backup: None,
+            kind: ShellUninstallKind::AlreadyAbsent,
+            original,
+            replacement: None,
         });
     }
-    let managed = locate_managed_block(&content, shell, &path)?;
+    let managed = locate_managed_block(content, shell, &path)?;
     let suffix = &content[managed.end..];
     let mut restored = content[..managed.start].to_owned();
     if managed.metadata.added_separator && suffix.is_empty() {
@@ -322,16 +424,19 @@ pub fn uninstall(
         restored.pop();
     }
     restored.push_str(suffix);
-    let backup = Some(create_backup(&path)?);
-    if managed.metadata.created_file && restored.is_empty() {
-        fs::remove_file(&path).map_err(|error| ShellInstallError::Io(path.clone(), error))?;
+    let replacement = if managed.metadata.created_file && restored.is_empty() {
+        None
     } else {
-        write_atomic(&path, restored.as_bytes())?;
-    }
-    Ok(ShellChange {
-        kind: ChangeKind::Uninstalled,
+        Some(restored.into_bytes())
+    };
+    let backup = planned_backup_path(&path)?;
+    Ok(ShellUninstallPlan {
+        shell,
         path,
-        backup,
+        backup: Some(backup),
+        kind: ShellUninstallKind::RemoveManagedBlock,
+        original,
+        replacement,
     })
 }
 
@@ -364,27 +469,32 @@ fn install_fish(environment: &ShellEnvironment) -> Result<ShellChange, ShellInst
     })
 }
 
-fn uninstall_fish(environment: &ShellEnvironment) -> Result<ShellChange, ShellInstallError> {
+fn plan_uninstall_fish(
+    environment: &ShellEnvironment,
+) -> Result<ShellUninstallPlan, ShellInstallError> {
     let path = environment.startup_path(ShellKind::Fish);
-    refuse_symlink(&path)?;
-    if !path.exists() {
-        return Ok(ShellChange {
-            kind: ChangeKind::AlreadyAbsent,
+    let original = capture_snapshot(&path)?;
+    let PathSnapshot::File { content, .. } = &original else {
+        return Ok(ShellUninstallPlan {
+            shell: ShellKind::Fish,
             path,
             backup: None,
+            kind: ShellUninstallKind::AlreadyAbsent,
+            original,
+            replacement: None,
         });
-    }
-    let content =
-        fs::read_to_string(&path).map_err(|error| ShellInstallError::Io(path.clone(), error))?;
-    if content != integration(ShellKind::Fish) {
+    };
+    if content.as_slice() != integration(ShellKind::Fish).as_bytes() {
         return Err(ShellInstallError::OwnedFileConflict(path));
     }
-    let backup = Some(create_backup(&path)?);
-    fs::remove_file(&path).map_err(|error| ShellInstallError::Io(path.clone(), error))?;
-    Ok(ShellChange {
-        kind: ChangeKind::Uninstalled,
+    let backup = planned_backup_path(&path)?;
+    Ok(ShellUninstallPlan {
+        shell: ShellKind::Fish,
         path,
-        backup,
+        backup: Some(backup),
+        kind: ShellUninstallKind::RemoveOwnedFile,
+        original,
+        replacement: None,
     })
 }
 
@@ -533,7 +643,122 @@ fn alias_defines_fuck(line: &str) -> bool {
     remainder == "fuck" || remainder.starts_with("fuck=") || remainder.starts_with("fuck ")
 }
 
+#[derive(Clone, Debug)]
+enum PathSnapshot {
+    Absent,
+    File {
+        content: Vec<u8>,
+        permissions: fs::Permissions,
+        stamp: FileStamp,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    readonly: bool,
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+    #[cfg(unix)]
+    mode: u32,
+}
+
+impl FileStamp {
+    fn from_metadata(metadata: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+
+        Self {
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+            readonly: metadata.permissions().readonly(),
+            #[cfg(unix)]
+            device: metadata.dev(),
+            #[cfg(unix)]
+            inode: metadata.ino(),
+            #[cfg(unix)]
+            mode: metadata.mode(),
+        }
+    }
+}
+
+fn capture_snapshot(path: &Path) -> Result<PathSnapshot, ShellInstallError> {
+    let before = match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Err(ShellInstallError::SymlinkUnsupported(path.to_path_buf()))
+        }
+        Ok(metadata) if !metadata.is_file() => {
+            return Err(ShellInstallError::Unsupported(format!(
+                "{} is not a regular file",
+                path.display()
+            )))
+        }
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(PathSnapshot::Absent),
+        Err(error) => return Err(ShellInstallError::Io(path.to_path_buf(), error)),
+    };
+    let content =
+        fs::read(path).map_err(|error| ShellInstallError::Io(path.to_path_buf(), error))?;
+    let after = fs::symlink_metadata(path)
+        .map_err(|error| ShellInstallError::Io(path.to_path_buf(), error))?;
+    if after.file_type().is_symlink()
+        || !after.is_file()
+        || FileStamp::from_metadata(&before) != FileStamp::from_metadata(&after)
+    {
+        return Err(ShellInstallError::SnapshotChanged(path.to_path_buf()));
+    }
+    Ok(PathSnapshot::File {
+        content,
+        permissions: after.permissions(),
+        stamp: FileStamp::from_metadata(&after),
+    })
+}
+
+fn ensure_snapshot(path: &Path, expected: &PathSnapshot) -> Result<(), ShellInstallError> {
+    let current = capture_snapshot(path)?;
+    let matches = match (expected, current) {
+        (PathSnapshot::Absent, PathSnapshot::Absent) => true,
+        (
+            PathSnapshot::File {
+                content: expected_content,
+                stamp: expected_stamp,
+                ..
+            },
+            PathSnapshot::File { content, stamp, .. },
+        ) => expected_content == &content && expected_stamp == &stamp,
+        _ => false,
+    };
+    if matches {
+        Ok(())
+    } else {
+        Err(ShellInstallError::SnapshotChanged(path.to_path_buf()))
+    }
+}
+
+fn ensure_post_state(path: &Path, expected: Option<&[u8]>) -> Result<(), ShellInstallError> {
+    let current = capture_snapshot(path)?;
+    let matches = match (expected, current) {
+        (None, PathSnapshot::Absent) => true,
+        (Some(expected), PathSnapshot::File { content, .. }) => expected == content,
+        _ => false,
+    };
+    if matches {
+        Ok(())
+    } else {
+        Err(ShellInstallError::SnapshotChanged(path.to_path_buf()))
+    }
+}
+
 fn create_backup(path: &Path) -> Result<PathBuf, ShellInstallError> {
+    let backup = planned_backup_path(path)?;
+    create_backup_at(path, &backup)?;
+    Ok(backup)
+}
+
+fn planned_backup_path(path: &Path) -> Result<PathBuf, ShellInstallError> {
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
@@ -542,7 +767,26 @@ fn create_backup(path: &Path) -> Result<PathBuf, ShellInstallError> {
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("shell-config");
-    let backup = path.with_file_name(format!("{name}.fxxkai.bak.{nonce}"));
+    for attempt in 0..1024_u32 {
+        let suffix = if attempt == 0 {
+            nonce.to_string()
+        } else {
+            format!("{nonce}.{attempt}")
+        };
+        let backup = path.with_file_name(format!("{name}.fxxkai.bak.{suffix}"));
+        match fs::symlink_metadata(&backup) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(backup),
+            Ok(_) => {}
+            Err(error) => return Err(ShellInstallError::Io(backup, error)),
+        }
+    }
+    Err(ShellInstallError::Unsupported(format!(
+        "cannot choose a unique backup path for {}",
+        path.display()
+    )))
+}
+
+fn create_backup_at(path: &Path, backup: &Path) -> Result<(), ShellInstallError> {
     let permissions = fs::metadata(path)
         .map_err(|error| ShellInstallError::Io(path.to_path_buf(), error))?
         .permissions();
@@ -554,17 +798,16 @@ fn create_backup(path: &Path) -> Result<PathBuf, ShellInstallError> {
         options.mode(permissions.mode() & 0o777);
     }
     let mut target = options
-        .open(&backup)
-        .map_err(|error| ShellInstallError::Io(backup.clone(), error))?;
-    fs::set_permissions(&backup, permissions)
-        .map_err(|error| ShellInstallError::Io(backup.clone(), error))?;
+        .open(backup)
+        .map_err(|error| ShellInstallError::Io(backup.to_path_buf(), error))?;
+    fs::set_permissions(backup, permissions)
+        .map_err(|error| ShellInstallError::Io(backup.to_path_buf(), error))?;
     let content =
         fs::read(path).map_err(|error| ShellInstallError::Io(path.to_path_buf(), error))?;
     target
         .write_all(&content)
         .and_then(|_| target.sync_all())
-        .map_err(|error| ShellInstallError::Io(backup.clone(), error))?;
-    Ok(backup)
+        .map_err(|error| ShellInstallError::Io(backup.to_path_buf(), error))
 }
 
 fn write_atomic(path: &Path, content: &[u8]) -> Result<(), ShellInstallError> {
@@ -629,6 +872,7 @@ pub enum ShellInstallError {
     ManagedConflict(PathBuf),
     OwnedFileConflict(PathBuf),
     SymlinkUnsupported(PathBuf),
+    SnapshotChanged(PathBuf),
 }
 
 impl fmt::Display for ShellInstallError {
@@ -655,6 +899,11 @@ impl fmt::Display for ShellInstallError {
             Self::SymlinkUnsupported(path) => write!(
                 formatter,
                 "{} is a symbolic link; refusing automated changes so the link is not replaced—use `fxxkai init <shell>` from the linked configuration instead",
+                path.display()
+            ),
+            Self::SnapshotChanged(path) => write!(
+                formatter,
+                "{} changed after the shell uninstall plan was created; refusing to overwrite newer content",
                 path.display()
             ),
         }

@@ -72,6 +72,23 @@ impl StructuredOutputMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SettingSource {
+    Default,
+    Config,
+    Environment,
+}
+
+impl SettingSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Config => "config",
+            Self::Environment => "environment",
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Config {
     pub version: u32,
@@ -81,6 +98,10 @@ pub struct Config {
     pub structured_output: StructuredOutputMode,
     pub timeout_seconds: u64,
     pub ai_enabled: bool,
+    pub adaptive_enabled: bool,
+    pub adaptive_completions: bool,
+    pub adaptive_enabled_source: SettingSource,
+    pub adaptive_completions_source: SettingSource,
     pub tmux_capture: bool,
     pub max_output_bytes: usize,
     pub max_output_lines: usize,
@@ -100,6 +121,13 @@ impl fmt::Debug for Config {
             .field("structured_output", &self.structured_output)
             .field("timeout_seconds", &self.timeout_seconds)
             .field("ai_enabled", &self.ai_enabled)
+            .field("adaptive_enabled", &self.adaptive_enabled)
+            .field("adaptive_completions", &self.adaptive_completions)
+            .field("adaptive_enabled_source", &self.adaptive_enabled_source)
+            .field(
+                "adaptive_completions_source",
+                &self.adaptive_completions_source,
+            )
             .field("tmux_capture", &self.tmux_capture)
             .field("max_output_bytes", &self.max_output_bytes)
             .field("max_output_lines", &self.max_output_lines)
@@ -120,6 +148,10 @@ impl Config {
             structured_output: StructuredOutputMode::Auto,
             timeout_seconds: DEFAULT_TIMEOUT_SECONDS,
             ai_enabled: true,
+            adaptive_enabled: true,
+            adaptive_completions: true,
+            adaptive_enabled_source: SettingSource::Default,
+            adaptive_completions_source: SettingSource::Default,
             tmux_capture: false,
             max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
             max_output_lines: DEFAULT_MAX_OUTPUT_LINES,
@@ -241,6 +273,8 @@ pub fn dedicated_environment() -> BTreeMap<String, String> {
         "FXXKAI_STRUCTURED_OUTPUT",
         "FXXKAI_TIMEOUT_SECONDS",
         "FXXKAI_AI_ENABLED",
+        "FXXKAI_ADAPTIVE_ENABLED",
+        "FXXKAI_ADAPTIVE_COMPLETIONS",
         "FXXKAI_TMUX_CAPTURE",
         "FXXKAI_LANG",
         "LC_ALL",
@@ -370,6 +404,8 @@ fn apply_entries(
         "structured_output",
         "timeout_seconds",
         "ai_enabled",
+        "adaptive_enabled",
+        "adaptive_completions",
         "tmux_capture",
         "max_output_bytes",
         "max_output_lines",
@@ -404,6 +440,14 @@ fn apply_entries(
     }
     if let Some(value) = entries.get("ai_enabled") {
         config.ai_enabled = parse_bool("ai_enabled", value)?;
+    }
+    if let Some(value) = entries.get("adaptive_enabled") {
+        config.adaptive_enabled = parse_bool("adaptive_enabled", value)?;
+        config.adaptive_enabled_source = SettingSource::Config;
+    }
+    if let Some(value) = entries.get("adaptive_completions") {
+        config.adaptive_completions = parse_bool("adaptive_completions", value)?;
+        config.adaptive_completions_source = SettingSource::Config;
     }
     if let Some(value) = entries.get("tmux_capture") {
         config.tmux_capture = parse_bool("tmux_capture", value)?;
@@ -441,6 +485,14 @@ fn apply_environment(
     }
     if let Some(value) = environment.get("FXXKAI_AI_ENABLED") {
         config.ai_enabled = parse_bool("FXXKAI_AI_ENABLED", value)?;
+    }
+    if let Some(value) = environment.get("FXXKAI_ADAPTIVE_ENABLED") {
+        config.adaptive_enabled = parse_bool("FXXKAI_ADAPTIVE_ENABLED", value)?;
+        config.adaptive_enabled_source = SettingSource::Environment;
+    }
+    if let Some(value) = environment.get("FXXKAI_ADAPTIVE_COMPLETIONS") {
+        config.adaptive_completions = parse_bool("FXXKAI_ADAPTIVE_COMPLETIONS", value)?;
+        config.adaptive_completions_source = SettingSource::Environment;
     }
     if let Some(value) = environment.get("FXXKAI_TMUX_CAPTURE") {
         config.tmux_capture = parse_bool("FXXKAI_TMUX_CAPTURE", value)?;
@@ -679,13 +731,15 @@ pub fn save(config: &Config) -> Result<(), ConfigError> {
 
 fn serialize(config: &Config) -> String {
     let mut output = format!(
-        "version = {}\nbase_url = {}\nmodel = {}\nstructured_output = {}\ntimeout_seconds = {}\nai_enabled = {}\ntmux_capture = {}\nmax_output_bytes = {}\nmax_output_lines = {}\nlanguage = {}\n",
+        "version = {}\nbase_url = {}\nmodel = {}\nstructured_output = {}\ntimeout_seconds = {}\nai_enabled = {}\nadaptive_enabled = {}\nadaptive_completions = {}\ntmux_capture = {}\nmax_output_bytes = {}\nmax_output_lines = {}\nlanguage = {}\n",
         config.version,
         json::quote(&config.base_url),
         json::quote(&config.model),
         json::quote(config.structured_output.as_str()),
         config.timeout_seconds,
         config.ai_enabled,
+        config.adaptive_enabled,
+        config.adaptive_completions,
         config.tmux_capture,
         config.max_output_bytes,
         config.max_output_lines,
@@ -808,6 +862,37 @@ mod tests {
         let config = Config::load_from(&path, &environment).unwrap();
         assert_eq!(config.model, "environment-model");
         assert!(!config.redacted_summary().contains("do-not-read"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn adaptive_defaults_are_backward_compatible_and_environment_wins() {
+        let root = temporary_path("adaptive-precedence");
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("config.toml");
+        fs::write(&path, "version = 1\nadaptive_enabled = false\n").unwrap();
+
+        let file = Config::load_from(&path, &BTreeMap::new()).unwrap();
+        assert!(!file.adaptive_enabled);
+        assert!(file.adaptive_completions);
+        assert_eq!(file.adaptive_enabled_source, SettingSource::Config);
+        assert_eq!(file.adaptive_completions_source, SettingSource::Default);
+
+        let environment = BTreeMap::from([
+            ("FXXKAI_ADAPTIVE_ENABLED".to_owned(), "true".to_owned()),
+            ("FXXKAI_ADAPTIVE_COMPLETIONS".to_owned(), "false".to_owned()),
+        ]);
+        let overridden = Config::load_from(&path, &environment).unwrap();
+        assert!(overridden.adaptive_enabled);
+        assert!(!overridden.adaptive_completions);
+        assert_eq!(
+            overridden.adaptive_enabled_source,
+            SettingSource::Environment
+        );
+        assert_eq!(
+            overridden.adaptive_completions_source,
+            SettingSource::Environment
+        );
         fs::remove_dir_all(root).unwrap();
     }
 

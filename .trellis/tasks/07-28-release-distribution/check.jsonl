@@ -1,0 +1,3 @@
+{"file": ".trellis/spec/backend/cli-command-assistant.md", "reason": "Verify uninstall and release changes do not weaken shell mutation, confirmation, localization, secret handling, or stdout execution contracts."}
+{"file": ".trellis/tasks/07-28-release-distribution/research/dist-packaging.md", "reason": "Verify generated artifacts and bootstrap behavior match the pinned tool evidence, especially checksum enforcement and Homebrew publication ownership."}
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "Audit the complete tag-to-release-to-installer-to-uninstaller flow and validate every generated/manual boundary."}

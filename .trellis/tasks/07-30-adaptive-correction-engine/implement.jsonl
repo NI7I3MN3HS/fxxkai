@@ -1,0 +1,5 @@
+{"file": ".trellis/spec/backend/index.md", "reason": "Backend pre-development checklist and package routing"}
+{"file": ".trellis/spec/backend/cli-command-assistant.md", "reason": "Authoritative command, candidate, risk, policy, shell, and uninstall contracts"}
+{"file": ".trellis/spec/guides/code-reuse-thinking-guide.md", "reason": "Prevent per-tool adapters from recreating duplicated rule logic"}
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "Trace manifest evidence through candidate, policy, i18n, config, doctor, and uninstall"}
+{"file": ".trellis/tasks/07-30-adaptive-correction-engine/research/adaptive-sources.md", "reason": "Primary-source adapter research and TheFuck rule audit"}

@@ -1,0 +1,4 @@
+{"file": ".trellis/spec/backend/cli-command-assistant.md", "reason": "Owns public CLI signatures, localized terminal interaction, exact shell integration mutation, and the action-only stdout safety boundary that uninstall must preserve."}
+{"file": ".trellis/tasks/07-28-release-distribution/research/dist-packaging.md", "reason": "Records the pinned dist 0.32.0 choice, verified macOS checksum gap, installer ownership, Homebrew prerequisite, and rejected packaging alternatives."}
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "The release lifecycle crosses generated configuration, CI, bootstrap shell, Rust ownership detection, GitHub Releases, and Homebrew and needs one explicit data-flow contract."}
+{"file": ".trellis/spec/guides/code-reuse-thinking-guide.md", "reason": "Implementation must extend the existing shell marker, atomic write, configuration path, terminal prompt, and localization owners instead of duplicating them."}

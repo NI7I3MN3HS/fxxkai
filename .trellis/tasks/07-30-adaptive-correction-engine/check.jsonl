@@ -1,0 +1,4 @@
+{"file": ".trellis/spec/backend/index.md", "reason": "Backend quality checklist and required validation commands"}
+{"file": ".trellis/spec/backend/cli-command-assistant.md", "reason": "Verify execution policy, action protocol, shell, i18n, and uninstall invariants"}
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "Audit all cross-layer consumers of new provenance, config, and cache contracts"}
+{"file": ".trellis/tasks/07-30-adaptive-correction-engine/research/adaptive-sources.md", "reason": "Check implementation against source capabilities and known safety limitations"}

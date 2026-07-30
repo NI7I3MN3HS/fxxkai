@@ -1,0 +1,54 @@
+[workspace]
+members = ["cargo:."]
+
+# dist is the only owner of the release target matrix, archives, generated
+# installers, Homebrew formula, checksums, attestations, and release workflow.
+[dist]
+cargo-dist-version = "0.32.0"
+ci = "github"
+hosting = "github"
+installers = ["shell", "homebrew"]
+targets = [
+  "x86_64-apple-darwin",
+  "aarch64-apple-darwin",
+  "x86_64-unknown-linux-musl",
+  "aarch64-unknown-linux-musl",
+]
+
+install-path = "~/.local/bin"
+# In dist 0.32.0 this disables the separate updater executable, not the managed
+# install receipt. The bootstrap intentionally does not set
+# FXXKAI_DISABLE_UPDATE or FXXKAI_UNMANAGED_INSTALL, so the receipt remains.
+install-updater = false
+
+checksum = "sha256"
+source-tarball = false
+auto-includes = false
+include = [
+  "README.md",
+  "README.zh-CN.md",
+  "CHANGELOG.md",
+  "LICENSE-MIT",
+  "LICENSE-APACHE",
+]
+
+tap = "NI7I3MN3HS/homebrew-tap"
+publish-jobs = ["homebrew"]
+publish-prereleases = false
+
+# cargo-dist's stock release body advertises its generated installer directly.
+# That installer does not require SHA-256 verification on stock macOS, so keep
+# the package hidden there and replace the empty body in a pre-publish host job
+# with the verified changelog text from the immutable dist plan.
+host-jobs = ["./update-release-notes"]
+github-custom-job-permissions = { "update-release-notes" = { contents = "write" } }
+
+# Attest during hosting so target-local and global artifacts (including both
+# shell scripts) are covered together.
+github-attestations = true
+github-attestations-phase = "host"
+github-attestations-filters = ["*"]
+
+[[dist.extra-artifacts]]
+artifacts = ["target/distrib/fxxkai-bootstrap.sh"]
+build = ["sh", "scripts/prepare-release-bootstrap.sh"]

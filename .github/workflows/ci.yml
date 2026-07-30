@@ -7,6 +7,9 @@ on:
 permissions:
   contents: read
 
+env:
+  RUST_TOOLCHAIN: "1.97.1"
+
 jobs:
   quality:
     name: ${{ matrix.os }}
@@ -20,7 +23,9 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - name: Install additional Linux shells
         if: runner.os == 'Linux'
@@ -28,31 +33,80 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes zsh fish
 
-      - name: Install tools from mise.toml
-        uses: jdx/mise-action@v3
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@master
         with:
-          cache: true
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: rustfmt, clippy
 
       - name: Formatting
-        run: mise exec -- cargo fmt --all -- --check
+        run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: mise exec -- cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo clippy --all-targets --all-features -- -D warnings
 
       - name: Tests
-        run: mise exec -- cargo test --all
+        run: cargo test --all
 
       - name: Generated shell syntax
         shell: bash
         run: |
           set -o pipefail
-          mise exec -- cargo run --quiet -- init bash | bash -n
-          mise exec -- cargo run --quiet -- init zsh | zsh -n
+          cargo run --quiet -- init bash | bash -n
+          cargo run --quiet -- init zsh | zsh -n
           if command -v fish >/dev/null 2>&1; then
-            mise exec -- cargo run --quiet -- init fish | fish -n
+            cargo run --quiet -- init fish | fish -n
           else
             echo "fish unavailable on this runner; Rust smoke test records the skip"
           fi
+
+      - name: Verified bootstrap tests
+        run: sh scripts/tests/install.sh
+
+      - name: Whitespace
+        run: git diff --check
+
+  release-plan:
+    name: dist release plan
+    needs: quality
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Install pinned dist
+        shell: bash
+        run: |
+          curl \
+            --disable \
+            --proto '=https' \
+            --proto-redir '=https' \
+            --tlsv1.2 \
+            --location \
+            --fail \
+            --silent \
+            --show-error \
+            --output "$RUNNER_TEMP/cargo-dist-installer.sh" \
+            https://github.com/axodotdev/cargo-dist/releases/download/v0.32.0/cargo-dist-installer.sh
+          CARGO_DIST_INSTALL_DIR="$RUNNER_TEMP/cargo-dist" \
+            CARGO_DIST_NO_MODIFY_PATH=1 \
+            sh "$RUNNER_TEMP/cargo-dist-installer.sh"
+          echo "$RUNNER_TEMP/cargo-dist/bin" >> "$GITHUB_PATH"
+
+      - name: Confirm dist version
+        run: test "$(dist --version)" = "cargo-dist 0.32.0"
+
+      - name: Generated release workflow is current
+        run: dist generate --check
+
+      - name: Release plan
+        run: dist plan
+
+      - name: Generated installer and artifact contract
+        run: sh scripts/tests/dist.sh
 
       - name: Whitespace
         run: git diff --check

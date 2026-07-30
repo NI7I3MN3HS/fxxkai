@@ -1,4 +1,8 @@
-use crate::candidate::{deduplicate_and_rank, CandidateSource, CommandCandidate, RiskLevel};
+use crate::candidate::{
+    deduplicate_and_rank, CandidateSource, CommandCandidate, LocalSource, RiskLevel,
+};
+pub use crate::command::shell_quote;
+use crate::command::ParsedInvocation as SimpleCommand;
 use crate::context::CommandContext;
 use crate::i18n::{Message, Translator};
 use std::fs;
@@ -21,7 +25,6 @@ enum RuleKind {
     GitMissingUpstream,
     CdSiblingTypo,
     CdCreateMissing,
-    DuplicateToken,
     PackagePermission,
     MissingExecutableBit,
     ExactOutputSuggestion,
@@ -77,14 +80,6 @@ pub const BUILTIN_RULES: &[RuleDefinition] = &[
         kind: RuleKind::CdSiblingTypo,
     },
     RuleDefinition {
-        id: "duplicate-command-token",
-        requires_output: false,
-        priority: 90,
-        confidence: 965,
-        risk_hint: RiskLevel::Normal,
-        kind: RuleKind::DuplicateToken,
-    },
-    RuleDefinition {
         id: "executable-typo",
         requires_output: false,
         priority: 80,
@@ -113,7 +108,7 @@ pub fn evaluate_with_translator(
     let Some(raw_command) = context.previous_command.as_deref() else {
         return Vec::new();
     };
-    let Some(parsed) = SimpleCommand::parse(raw_command) else {
+    let Ok(parsed) = SimpleCommand::parse(raw_command) else {
         return Vec::new();
     };
     let mut results = Vec::new();
@@ -127,7 +122,6 @@ pub fn evaluate_with_translator(
             RuleKind::GitMissingUpstream => git_missing_upstream(context, &parsed),
             RuleKind::CdSiblingTypo => cd_sibling_typo(context, &parsed),
             RuleKind::CdCreateMissing => cd_create_missing(context, &parsed),
-            RuleKind::DuplicateToken => duplicate_token(&parsed),
             RuleKind::PackagePermission => package_permission(context, &parsed),
             RuleKind::MissingExecutableBit => missing_executable_bit(context, &parsed),
             RuleKind::ExactOutputSuggestion => exact_output_suggestion(context, &parsed),
@@ -137,7 +131,7 @@ pub fn evaluate_with_translator(
             if let Ok(candidate) = CommandCandidate::new(
                 suggestion.command,
                 suggestion.explanation.render(translator),
-                CandidateSource::LocalRule(rule.id.to_owned()),
+                CandidateSource::Local(LocalSource::BundledRule(rule.id.to_owned())),
                 suggestion.confidence.unwrap_or(rule.confidence),
                 rule.priority,
                 suggestion.specificity,
@@ -180,7 +174,6 @@ enum RuleExplanation {
     GitUpstream,
     CdSibling(String),
     CdCreate,
-    DuplicateToken,
     PackagePrivilege,
     ExecutableBit,
     EmittedSubcommand {
@@ -204,7 +197,6 @@ impl RuleExplanation {
             Self::GitUpstream => Message::RuleGitUpstream,
             Self::CdSibling(sibling) => Message::RuleCdSibling(sibling),
             Self::CdCreate => Message::RuleCdCreate,
-            Self::DuplicateToken => Message::RuleDuplicateToken,
             Self::PackagePrivilege => Message::RulePackagePrivilege,
             Self::ExecutableBit => Message::RuleExecutableBit,
             Self::EmittedSubcommand {
@@ -217,117 +209,6 @@ impl RuleExplanation {
             Self::ExactCommand(executable) => Message::RuleExactCommand(executable),
         };
         translator.message(message)
-    }
-}
-
-#[derive(Clone, Debug)]
-struct ParsedToken {
-    value: String,
-    start: usize,
-    end: usize,
-}
-
-#[derive(Clone, Debug)]
-struct SimpleCommand<'a> {
-    raw: &'a str,
-    tokens: Vec<ParsedToken>,
-}
-
-impl<'a> SimpleCommand<'a> {
-    fn parse(raw: &'a str) -> Option<Self> {
-        if raw.trim().is_empty() || raw.contains(['\0', '\r', '\n']) {
-            return None;
-        }
-        let bytes = raw.as_bytes();
-        let mut index = 0;
-        let mut tokens = Vec::new();
-        while index < bytes.len() {
-            while index < bytes.len() && bytes[index].is_ascii_whitespace() {
-                index += 1;
-            }
-            if index == bytes.len() {
-                break;
-            }
-            let start = index;
-            let mut value = String::new();
-            let mut quote = None;
-            while index < bytes.len() {
-                let character = raw[index..].chars().next()?;
-                let width = character.len_utf8();
-                if let Some(active) = quote {
-                    if character == active {
-                        quote = None;
-                        index += width;
-                    } else if character == '\\' && active == '"' {
-                        index += width;
-                        let escaped = raw[index..].chars().next()?;
-                        if matches!(escaped, '$' | '`' | '\\' | '"') {
-                            value.push(escaped);
-                            index += escaped.len_utf8();
-                        } else {
-                            value.push('\\');
-                        }
-                    } else {
-                        if matches!(character, '$' | '`') {
-                            return None;
-                        }
-                        value.push(character);
-                        index += width;
-                    }
-                    continue;
-                }
-                match character {
-                    value_character if value_character.is_whitespace() => break,
-                    '\'' | '"' => {
-                        quote = Some(character);
-                        index += width;
-                    }
-                    '\\' => {
-                        index += width;
-                        let escaped = raw[index..].chars().next()?;
-                        value.push(escaped);
-                        index += escaped.len_utf8();
-                    }
-                    ';' | '|' | '&' | '>' | '<' | '`' | '$' | '(' | ')' => return None,
-                    _ => {
-                        value.push(character);
-                        index += width;
-                    }
-                }
-            }
-            if quote.is_some() || value.is_empty() {
-                return None;
-            }
-            tokens.push(ParsedToken {
-                value,
-                start,
-                end: index,
-            });
-        }
-        (!tokens.is_empty()).then_some(Self { raw, tokens })
-    }
-
-    fn replace(&self, token_index: usize, replacement: &str) -> Option<String> {
-        let token = self.tokens.get(token_index)?;
-        let mut output = String::with_capacity(self.raw.len() + replacement.len());
-        output.push_str(&self.raw[..token.start]);
-        output.push_str(replacement);
-        output.push_str(&self.raw[token.end..]);
-        Some(output)
-    }
-
-    fn remove(&self, token_index: usize) -> Option<String> {
-        let token = self.tokens.get(token_index)?;
-        let (start, end) = if let Some(next) = self.tokens.get(token_index + 1) {
-            (token.start, next.start)
-        } else if token_index > 0 {
-            (self.tokens[token_index - 1].end, token.end)
-        } else {
-            (token.start, token.end)
-        };
-        let mut output = self.raw.to_owned();
-        output.replace_range(start..end, "");
-        Some(output)
     }
 }
 
@@ -429,7 +310,7 @@ fn git_missing_upstream(context: &CommandContext, command: &SimpleCommand<'_>) -
         {
             continue;
         }
-        let Some(parsed) = SimpleCommand::parse(candidate) else {
+        let Ok(parsed) = SimpleCommand::parse(candidate) else {
             continue;
         };
         if parsed.tokens.len() >= 4
@@ -536,22 +417,6 @@ fn cd_create_missing(context: &CommandContext, command: &SimpleCommand<'_>) -> V
         RuleExplanation::CdCreate,
         70,
     )]
-}
-
-fn duplicate_token(command: &SimpleCommand<'_>) -> Vec<Suggestion> {
-    if command.tokens.len() < 2 || command.tokens[0].value != command.tokens[1].value {
-        return Vec::new();
-    }
-    command
-        .remove(1)
-        .map(|new_command| {
-            vec![Suggestion::new(
-                new_command,
-                RuleExplanation::DuplicateToken,
-                60,
-            )]
-        })
-        .unwrap_or_default()
 }
 
 fn package_permission(context: &CommandContext, command: &SimpleCommand<'_>) -> Vec<Suggestion> {
@@ -662,7 +527,7 @@ fn exact_output_suggestion(
     for prefix in ["Try '", "Run '"] {
         if let Some(candidate) = extract_between(output, prefix, "'") {
             let candidate = candidate.trim();
-            let Some(parsed) = SimpleCommand::parse(candidate) else {
+            let Ok(parsed) = SimpleCommand::parse(candidate) else {
                 continue;
             };
             if parsed.tokens[0].value == executable {
@@ -717,21 +582,6 @@ fn safe_word(value: &str) -> bool {
         && value
             .chars()
             .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
-}
-
-pub fn shell_quote(value: &str) -> String {
-    if !value.is_empty()
-        && value.chars().all(|character| {
-            character.is_ascii_alphanumeric()
-                || matches!(
-                    character,
-                    '_' | '@' | '%' | '+' | '=' | ':' | ',' | '.' | '/' | '-'
-                )
-        })
-    {
-        return value.to_owned();
-    }
-    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 fn edit_distance_bounded(left: &str, right: &str, maximum: usize) -> Option<usize> {
@@ -806,9 +656,9 @@ mod tests {
     }
 
     fn find<'a>(candidates: &'a [CommandCandidate], rule: &str) -> Option<&'a CommandCandidate> {
-        candidates
-            .iter()
-            .find(|candidate| candidate.source == CandidateSource::LocalRule(rule.to_owned()))
+        candidates.iter().find(|candidate| {
+            candidate.source == CandidateSource::Local(LocalSource::BundledRule(rule.to_owned()))
+        })
     }
 
     #[test]
@@ -866,17 +716,6 @@ mod tests {
         assert_eq!(
             find(&candidates, "git-missing-upstream").unwrap().command,
             "git push --set-upstream origin feature"
-        );
-    }
-
-    #[test]
-    fn duplicate_token_preserves_remaining_quoting() {
-        let candidates = evaluate(&context("git git commit -m 'hello world'", None));
-        assert_eq!(
-            find(&candidates, "duplicate-command-token")
-                .unwrap()
-                .command,
-            "git commit -m 'hello world'"
         );
     }
 

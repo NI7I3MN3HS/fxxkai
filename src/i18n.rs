@@ -241,6 +241,7 @@ The installed shell function is `fuck`; the management binary is `fxxkai`.\n\n\
 Usage:\n\
   fxxkai init <bash|zsh|fish>\n\
   fxxkai shell <install|uninstall> <bash|zsh|fish>\n\
+  fxxkai uninstall [--keep-config]\n\
   fxxkai config <path|show|init|set|set-key|unset-key>\n\
   fxxkai doctor\n\n\
 Internal shell interface:\n\
@@ -255,6 +256,7 @@ Run `fxxkai init <shell>` to inspect the non-mutating integration."
 用法：\n\
   fxxkai init <bash|zsh|fish>\n\
   fxxkai shell <install|uninstall> <bash|zsh|fish>\n\
+  fxxkai uninstall [--keep-config]\n\
   fxxkai config <path|show|init|set|set-key|unset-key>\n\
   fxxkai doctor\n\n\
 Shell 内部接口：\n\
@@ -268,7 +270,7 @@ Shell 内部接口：\n\
     pub fn config_summary(self, config: &crate::config::Config) -> String {
         match self.context.language {
             Language::En => format!(
-                "config: {}\napi_key: {}\nbase_url: {}\nmodel: {}\nstructured_output: {}\ntimeout_seconds: {}\nai_enabled: {}\ntmux_capture: {}\nlanguage: {}\neffective_language: {}\nlanguage_source: {}",
+                "config: {}\napi_key: {}\nbase_url: {}\nmodel: {}\nstructured_output: {}\ntimeout_seconds: {}\nai_enabled: {}\nadaptive_enabled: {}\nadaptive_completions: {}\ntmux_capture: {}\nlanguage: {}\neffective_language: {}\nlanguage_source: {}",
                 config.path.display(),
                 if config.api_key.is_some() {
                     "[configured]"
@@ -280,13 +282,15 @@ Shell 内部接口：\n\
                 config.structured_output.as_str(),
                 config.timeout_seconds,
                 config.ai_enabled,
+                config.adaptive_enabled,
+                config.adaptive_completions,
                 config.tmux_capture,
                 config.language.as_str(),
                 config.language_context.language.as_str(),
                 config.language_context.source.as_str(),
             ),
             Language::ZhCn => format!(
-                "config: {}\napi_key: {}\nbase_url: {}\nmodel: {}\nstructured_output: {}\ntimeout_seconds: {}\nai_enabled: {}\ntmux_capture: {}\nlanguage: {}\neffective_language: {}\nlanguage_source: {}",
+                "config: {}\napi_key: {}\nbase_url: {}\nmodel: {}\nstructured_output: {}\ntimeout_seconds: {}\nai_enabled: {}\nadaptive_enabled: {}\nadaptive_completions: {}\ntmux_capture: {}\nlanguage: {}\neffective_language: {}\nlanguage_source: {}",
                 config.path.display(),
                 if config.api_key.is_some() {
                     "[已配置]"
@@ -298,6 +302,8 @@ Shell 内部接口：\n\
                 config.structured_output.as_str(),
                 config.timeout_seconds,
                 config.ai_enabled,
+                config.adaptive_enabled,
+                config.adaptive_completions,
                 config.tmux_capture,
                 config.language.as_str(),
                 config.language_context.language.as_str(),
@@ -307,19 +313,100 @@ Shell 内部接口：\n\
     }
 
     pub fn source_label(self, source: &crate::candidate::CandidateSource) -> String {
+        use crate::candidate::{CandidateSource, LocalSource};
         match (self.context.language, source) {
-            (Language::En, crate::candidate::CandidateSource::LocalRule(rule)) => {
+            (Language::En, CandidateSource::Local(LocalSource::BundledRule(rule))) => {
                 format!("local rule: {rule}")
             }
-            (Language::En, crate::candidate::CandidateSource::Ai(provider)) => {
+            (
+                Language::En,
+                CandidateSource::Local(LocalSource::Adaptive {
+                    provider,
+                    operator,
+                    executable,
+                }),
+            ) => {
+                format!("adaptive {operator}: {executable} via {provider}")
+            }
+            (Language::En, CandidateSource::Ai(provider)) => {
                 format!("AI: {provider}")
             }
-            (Language::ZhCn, crate::candidate::CandidateSource::LocalRule(rule)) => {
+            (Language::ZhCn, CandidateSource::Local(LocalSource::BundledRule(rule))) => {
                 format!("本地规则：{rule}")
             }
-            (Language::ZhCn, crate::candidate::CandidateSource::Ai(provider)) => {
+            (
+                Language::ZhCn,
+                CandidateSource::Local(LocalSource::Adaptive {
+                    provider,
+                    operator,
+                    executable,
+                }),
+            ) => {
+                format!("自适应纠正 {operator}：{executable}（来源：{provider}）")
+            }
+            (Language::ZhCn, CandidateSource::Ai(provider)) => {
                 format!("AI：{provider}")
             }
+        }
+    }
+
+    pub fn adaptive_explanation(self, operator: &str, original: &str, replacement: &str) -> String {
+        match self.context.language {
+            Language::En => match operator {
+                "executable-typo" => {
+                    format!("Replaces executable `{original}` with installed `{replacement}`.")
+                }
+                "subcommand-typo" => {
+                    format!("Replaces subcommand `{original}` with supported `{replacement}`.")
+                }
+                "option-typo" => {
+                    format!("Replaces option `{original}` with supported `{replacement}`.")
+                }
+                "option-placement" => {
+                    format!("Moves `{original}` to a grammar-valid option position.")
+                }
+                "missing-separator" => {
+                    format!("Splits `{original}` into supported command syntax `{replacement}`.")
+                }
+                "duplicate-token" => {
+                    format!("Removes duplicated token `{original}` after grammar validation.")
+                }
+                "emitted-suggestion" => {
+                    "Uses the mechanically equivalent command suggested by local error output."
+                        .to_owned()
+                }
+                "dynamic-argument" => {
+                    format!(
+                        "Replaces `{original}` with the unique local completion `{replacement}`."
+                    )
+                }
+                _ => format!("Applies local adaptive correction `{operator}`."),
+            },
+            Language::ZhCn => match operator {
+                "executable-typo" => {
+                    format!("将可执行程序 `{original}` 替换为已安装的 `{replacement}`。")
+                }
+                "subcommand-typo" => {
+                    format!("将子命令 `{original}` 替换为受支持的 `{replacement}`。")
+                }
+                "option-typo" => {
+                    format!("将选项 `{original}` 替换为受支持的 `{replacement}`。")
+                }
+                "option-placement" => {
+                    format!("把 `{original}` 移动到命令语法允许的选项位置。")
+                }
+                "missing-separator" => {
+                    format!("将 `{original}` 拆分为受支持的命令语法 `{replacement}`。")
+                }
+                "duplicate-token" => {
+                    format!("在完整语法验证后移除重复参数 `{original}`。")
+                }
+                "emitted-suggestion" => "采用本地错误输出中给出的机械等价命令。".to_owned(),
+                "dynamic-argument" => {
+                    format!("将 `{original}` 替换为唯一的本地补全项 `{replacement}`。")
+                }
+                _ => format!("应用本地自适应纠正 `{operator}`。"),
+            },
         }
     }
 
@@ -561,6 +648,101 @@ Shell 内部接口：\n\
                 "{} 是符号链接；为避免替换链接，拒绝自动更改。请从链接指向的配置中使用 `fxxkai init <shell>`",
                 path.display()
             ),
+            (Language::ZhCn, ShellInstallError::SnapshotChanged(path)) => format!(
+                "{} 在 Shell 卸载计划生成后发生变化；为避免覆盖新内容，拒绝继续",
+                path.display()
+            ),
+        }
+    }
+
+    pub fn uninstall_error(self, error: &crate::uninstall::UninstallError) -> String {
+        match self.context.language {
+            Language::En => error.to_string(),
+            Language::ZhCn => format!("卸载失败：{}", self.uninstall_error_detail(error)),
+        }
+    }
+
+    fn uninstall_error_detail(self, error: &crate::uninstall::UninstallError) -> String {
+        use crate::uninstall::UninstallError;
+        match error {
+            UninstallError::Environment(detail) => {
+                format!("无法准备卸载：{}", chinese_detail(detail))
+            }
+            UninstallError::Shell(error) => {
+                format!("Shell 预检失败：{}", self.shell_error(error))
+            }
+            UninstallError::UnsafePath(path) => format!(
+                "{} 位于受支持的精确卸载布局之外",
+                path.display()
+            ),
+            UninstallError::Symlink(path) => {
+                format!("{} 是符号链接；拒绝删除", path.display())
+            }
+            UninstallError::NotRegularFile(path) => {
+                format!("{} 不是受管理的普通文件", path.display())
+            }
+            UninstallError::NotDirectory(path) => {
+                format!("{} 不是预期的受管理目录", path.display())
+            }
+            UninstallError::InvalidCacheMarker(path) => format!(
+                "{} 不包含精确的 fxxkai 能力缓存所有权标记",
+                path.display()
+            ),
+            UninstallError::UnknownEntry(path) => format!(
+                "{} 不是已知的 fxxkai 自有条目；拒绝执行全部清理",
+                path.display()
+            ),
+            UninstallError::Receipt { path, detail } => format!(
+                "dist 收据 {} 无效：{}",
+                path.display(),
+                chinese_detail(detail)
+            ),
+            UninstallError::ReceiptMismatch { recorded, current } => format!(
+                "dist 收据记录的是 {}，但当前运行的可执行文件是 {}；拒绝自行删除",
+                recorded.display(),
+                current.display()
+            ),
+            UninstallError::UnsupportedChannel(path) => format!(
+                "无法证明 {} 属于受支持的 curl 或 Homebrew 安装；请手动移除这个复制、源码构建或 Cargo 安装的二进制",
+                path.display()
+            ),
+            UninstallError::HomebrewPrefixMismatch { prefix, executable } => format!(
+                "Homebrew 公式前缀 {} 不拥有 {}；拒绝移除软件包",
+                prefix.display(),
+                executable.display()
+            ),
+            UninstallError::HomebrewFailed => {
+                "`brew uninstall --formula fxxkai` 执行失败".to_owned()
+            }
+            UninstallError::Process {
+                program,
+                arguments,
+                detail,
+            } => format!(
+                "无法以固定参数 {:?} 运行 {}：{detail}",
+                arguments,
+                program.display()
+            ),
+            UninstallError::SnapshotChanged(path) => format!(
+                "{} 在卸载预检后发生变化；拒绝继续修改",
+                path.display()
+            ),
+            UninstallError::Io(path, error) => {
+                format!("无法访问 {}：{error}", path.display())
+            }
+            UninstallError::Apply { primary, rollback } if rollback.is_empty() => format!(
+                "卸载失败，但之前的所有更改均已回滚：{}",
+                self.uninstall_error_detail(primary)
+            ),
+            UninstallError::Apply { primary, rollback } => format!(
+                "卸载失败：{}；回滚也失败：{}",
+                self.uninstall_error_detail(primary),
+                rollback
+                    .iter()
+                    .map(|error| self.uninstall_error_detail(error))
+                    .collect::<Vec<_>>()
+                    .join("；")
+            ),
         }
     }
 
@@ -653,10 +835,32 @@ pub enum Message<'a> {
     DoctorAiDisabled,
     DoctorApiKeyConfigured,
     DoctorApiKeyMissing,
+    DoctorAdaptive {
+        enabled: bool,
+        source: &'a str,
+        completions: bool,
+        completions_source: &'a str,
+    },
+    DoctorUsageProvider,
+    DoctorHelpProvider,
+    DoctorFishProvider(bool),
+    DoctorCacheAbsent(&'a str),
+    DoctorCacheOk {
+        path: &'a str,
+        valid: usize,
+        invalid: usize,
+        temporary: usize,
+    },
+    DoctorCacheInvalid(&'a str),
     DoctorTmuxAvailable,
     DoctorTmuxUnavailable,
     DoctorTmuxDisabled,
     DoctorInvalidConfig(&'a str),
+    AdaptiveDiscoveryTimedOut,
+    AdaptiveDiscoveryRejected,
+    AdaptiveCompletionTimedOut,
+    AdaptiveCompletionUnavailable,
+    AdaptiveAiFallback,
     Warning(&'a str),
     OutputFileWarning {
         path: &'a Path,
@@ -679,6 +883,33 @@ pub enum Message<'a> {
     ApplyingLocalRule(&'a str),
     Cancelled,
     ShellActionRejected,
+    UninstallPreviewHeading,
+    UninstallShellAbsent {
+        shell: &'a str,
+        path: &'a Path,
+    },
+    UninstallShellRemove {
+        shell: &'a str,
+        path: &'a Path,
+        backup: &'a Path,
+    },
+    UninstallConfigRemove(&'a Path),
+    UninstallConfigKeep(&'a Path),
+    UninstallConfigAbsent(&'a Path),
+    UninstallCacheRemove(&'a Path),
+    UninstallCacheAbsent(&'a Path),
+    UninstallReceiptRemove(&'a Path),
+    UninstallAppDirectoryRemove(&'a Path),
+    UninstallExecutableRemove(&'a Path),
+    UninstallHomebrewRemove {
+        program: &'a Path,
+        executable: &'a Path,
+    },
+    ConfirmUninstall,
+    UninstallCancelled,
+    UninstallUnavailable,
+    UninstallSuccess,
+    UninstallKeptConfig(&'a Path),
     FlagRequiresValue(&'a str),
     FlagProvidedTwice(&'a str),
     UnknownFixOption(&'a str),
@@ -828,6 +1059,49 @@ fn english(message: Message<'_>) -> String {
         Message::DoctorApiKeyMissing => {
             "[WARN] no API key is configured; deterministic local fixes still work".to_owned()
         }
+        Message::DoctorAdaptive {
+            enabled,
+            source,
+            completions,
+            completions_source,
+        } => format!(
+            "[OK] adaptive engine: {} (source: {source}); contextual completions: {} (source: {completions_source})",
+            if enabled { "enabled" } else { "disabled" },
+            if completions { "enabled" } else { "disabled" },
+        ),
+        Message::DoctorUsageProvider => {
+            "[OK] adaptive provider available: Usage KDL v2".to_owned()
+        }
+        Message::DoctorHelpProvider => {
+            "[OK] adaptive provider available: conventional --help".to_owned()
+        }
+        Message::DoctorFishProvider(true) => {
+            "[OK] contextual provider available: Fish complete -C".to_owned()
+        }
+        Message::DoctorFishProvider(false) => {
+            "[WARN] contextual provider unavailable: Fish is not on PATH".to_owned()
+        }
+        Message::DoctorCacheAbsent(path) => {
+            format!("[OK] capability cache is empty: {path}")
+        }
+        Message::DoctorCacheOk {
+            path,
+            valid,
+            invalid,
+            temporary,
+        } => {
+            let status = if invalid == 0 && temporary == 0 {
+                "[OK]"
+            } else {
+                "[WARN]"
+            };
+            format!(
+                "{status} capability cache: {path} ({valid} valid, {invalid} invalid, {temporary} temporary)"
+            )
+        }
+        Message::DoctorCacheInvalid(path) => {
+            format!("[FAIL] capability cache ownership/status is invalid: {path}")
+        }
         Message::DoctorTmuxAvailable => {
             "[OK] optional tmux output provider is available".to_owned()
         }
@@ -838,6 +1112,22 @@ fn english(message: Message<'_>) -> String {
             "[OK] optional tmux output capture is disabled".to_owned()
         }
         Message::DoctorInvalidConfig(error) => format!("[FAIL] invalid configuration: {error}"),
+        Message::AdaptiveDiscoveryTimedOut => {
+            "adaptive capability discovery timed out; continuing without that source".to_owned()
+        }
+        Message::AdaptiveDiscoveryRejected => {
+            "adaptive capability discovery returned unavailable, oversized, or malformed evidence; continuing safely".to_owned()
+        }
+        Message::AdaptiveCompletionTimedOut => {
+            "Fish contextual completion timed out; continuing without completion evidence".to_owned()
+        }
+        Message::AdaptiveCompletionUnavailable => {
+            "Fish contextual completion is unavailable or invalid; continuing without it".to_owned()
+        }
+        Message::AdaptiveAiFallback => {
+            "no unique qualified local correction was found; using the configured AI fallback"
+                .to_owned()
+        }
         Message::Warning(warning) => format!("warning: {warning}"),
         Message::OutputFileWarning { path, error } => format!(
             "could not read explicit output file {} ({error}); continuing without it",
@@ -876,6 +1166,66 @@ fn english(message: Message<'_>) -> String {
         Message::ApplyingLocalRule(rule) => format!("Applying local rule `{rule}`."),
         Message::Cancelled => "cancelled; no command was authorized".to_owned(),
         Message::ShellActionRejected => "rejected an invalid shell action".to_owned(),
+        Message::UninstallPreviewHeading => {
+            "Clean uninstall plan (no changes have been made):".to_owned()
+        }
+        Message::UninstallShellAbsent { shell, path } => format!(
+            "  - {shell}: no managed integration at {}; leave unchanged",
+            path.display()
+        ),
+        Message::UninstallShellRemove {
+            shell,
+            path,
+            backup,
+        } => format!(
+            "  - {shell}: remove exact managed integration from {}; retain backup {}",
+            path.display(),
+            backup.display()
+        ),
+        Message::UninstallConfigRemove(path) => {
+            format!("  - remove configuration and stored API key: {}", path.display())
+        }
+        Message::UninstallConfigKeep(path) => {
+            format!("  - preserve configuration and stored API key: {}", path.display())
+        }
+        Message::UninstallConfigAbsent(path) => {
+            format!("  - configuration is already absent: {}", path.display())
+        }
+        Message::UninstallCacheRemove(path) => {
+            format!("  - remove verified capability cache: {}", path.display())
+        }
+        Message::UninstallCacheAbsent(path) => {
+            format!("  - capability cache is already absent: {}", path.display())
+        }
+        Message::UninstallReceiptRemove(path) => {
+            format!("  - remove exact dist receipt: {}", path.display())
+        }
+        Message::UninstallAppDirectoryRemove(path) => {
+            format!("  - remove the now-empty fxxkai directory: {}", path.display())
+        }
+        Message::UninstallExecutableRemove(path) => {
+            format!("  - remove receipt-matched executable last: {}", path.display())
+        }
+        Message::UninstallHomebrewRemove {
+            program,
+            executable,
+        } => format!(
+            "  - remove the Homebrew package owning {} by running {} with fixed arguments: uninstall --formula fxxkai",
+            executable.display(),
+            program.display(),
+        ),
+        Message::ConfirmUninstall => {
+            "Confirm / cancel this exact clean uninstall [y/N]: ".to_owned()
+        }
+        Message::UninstallCancelled => "cancelled; nothing was removed".to_owned(),
+        Message::UninstallUnavailable => {
+            "clean uninstall requires an interactive controlling terminal; nothing was removed"
+                .to_owned()
+        }
+        Message::UninstallSuccess => "clean uninstall completed".to_owned(),
+        Message::UninstallKeptConfig(path) => {
+            format!("configuration was preserved: {}", path.display())
+        }
         Message::FlagRequiresValue(flag) => format!("{flag} requires a value"),
         Message::FlagProvidedTwice(flag) => format!("{flag} was provided twice"),
         Message::UnknownFixOption(option) => format!("unknown fix option '{option}'"),
@@ -1051,12 +1401,64 @@ fn chinese(message: Message<'_>) -> String {
         Message::DoctorApiKeyMissing => {
             "[警告] 未配置 API 密钥；确定性的本地修复仍可使用".to_owned()
         }
+        Message::DoctorAdaptive {
+            enabled,
+            source,
+            completions,
+            completions_source,
+        } => {
+            format!(
+            "[正常] 自适应引擎：{}（来源：{source}）；上下文补全：{}（来源：{completions_source}）",
+            if enabled { "已启用" } else { "已禁用" },
+            if completions { "已启用" } else { "已禁用" },
+        )
+        }
+        Message::DoctorUsageProvider => "[正常] 自适应来源可用：Usage KDL v2".to_owned(),
+        Message::DoctorHelpProvider => "[正常] 自适应来源可用：常规 --help".to_owned(),
+        Message::DoctorFishProvider(true) => "[正常] 上下文来源可用：Fish complete -C".to_owned(),
+        Message::DoctorFishProvider(false) => {
+            "[警告] 上下文来源不可用：PATH 中找不到 Fish".to_owned()
+        }
+        Message::DoctorCacheAbsent(path) => {
+            format!("[正常] 能力缓存为空：{path}")
+        }
+        Message::DoctorCacheOk {
+            path,
+            valid,
+            invalid,
+            temporary,
+        } => {
+            let status = if invalid == 0 && temporary == 0 {
+                "[正常]"
+            } else {
+                "[警告]"
+            };
+            format!(
+                "{status} 能力缓存：{path}（{valid} 个有效、{invalid} 个无效、{temporary} 个临时项）"
+            )
+        }
+        Message::DoctorCacheInvalid(path) => {
+            format!("[失败] 能力缓存的所有权或状态无效：{path}")
+        }
         Message::DoctorTmuxAvailable => "[正常] 可使用可选的 tmux 输出提供器".to_owned(),
         Message::DoctorTmuxUnavailable => {
             "[失败] tmux_capture 已启用，但 PATH 中找不到 tmux".to_owned()
         }
         Message::DoctorTmuxDisabled => "[正常] 可选的 tmux 输出捕获已禁用".to_owned(),
         Message::DoctorInvalidConfig(error) => format!("[失败] 配置无效：{error}"),
+        Message::AdaptiveDiscoveryTimedOut => "自适应能力发现超时；将不使用该来源并继续".to_owned(),
+        Message::AdaptiveDiscoveryRejected => {
+            "自适应能力发现返回不可用、过大或格式异常的证据；将安全继续".to_owned()
+        }
+        Message::AdaptiveCompletionTimedOut => {
+            "Fish 上下文补全超时；将不使用补全证据并继续".to_owned()
+        }
+        Message::AdaptiveCompletionUnavailable => {
+            "Fish 上下文补全不可用或无效；将不使用该来源并继续".to_owned()
+        }
+        Message::AdaptiveAiFallback => {
+            "未找到唯一且符合条件的本地纠正；将使用已配置的 AI 回退".to_owned()
+        }
         Message::Warning(warning) => format!("警告：{warning}"),
         Message::OutputFileWarning { path, error } => format!(
             "无法读取显式输出文件 {}（{error}）；将不使用该输出并继续",
@@ -1091,6 +1493,59 @@ fn chinese(message: Message<'_>) -> String {
         Message::ApplyingLocalRule(rule) => format!("正在应用本地规则 `{rule}`。"),
         Message::Cancelled => "已取消；未授权任何命令".to_owned(),
         Message::ShellActionRejected => "已拒绝无效的 Shell 操作".to_owned(),
+        Message::UninstallPreviewHeading => "完整卸载计划（尚未进行任何更改）：".to_owned(),
+        Message::UninstallShellAbsent { shell, path } => format!(
+            "  - {shell}：{} 中没有受管理的集成；保持不变",
+            path.display()
+        ),
+        Message::UninstallShellRemove {
+            shell,
+            path,
+            backup,
+        } => format!(
+            "  - {shell}：从 {} 精确移除受管理集成；保留备份 {}",
+            path.display(),
+            backup.display()
+        ),
+        Message::UninstallConfigRemove(path) => {
+            format!("  - 删除配置及其中存储的 API 密钥：{}", path.display())
+        }
+        Message::UninstallConfigKeep(path) => {
+            format!("  - 保留配置及其中存储的 API 密钥：{}", path.display())
+        }
+        Message::UninstallConfigAbsent(path) => {
+            format!("  - 配置已不存在：{}", path.display())
+        }
+        Message::UninstallCacheRemove(path) => {
+            format!("  - 删除已验证所有权的能力缓存：{}", path.display())
+        }
+        Message::UninstallCacheAbsent(path) => {
+            format!("  - 能力缓存已不存在：{}", path.display())
+        }
+        Message::UninstallReceiptRemove(path) => {
+            format!("  - 删除精确匹配的 dist 收据：{}", path.display())
+        }
+        Message::UninstallAppDirectoryRemove(path) => {
+            format!("  - 删除已经为空的 fxxkai 目录：{}", path.display())
+        }
+        Message::UninstallExecutableRemove(path) => {
+            format!("  - 最后删除与收据匹配的可执行文件：{}", path.display())
+        }
+        Message::UninstallHomebrewRemove {
+            program,
+            executable,
+        } => format!(
+            "  - 移除拥有 {} 的 Homebrew 软件包；以固定参数运行 {}：uninstall --formula fxxkai",
+            executable.display(),
+            program.display(),
+        ),
+        Message::ConfirmUninstall => "确认或取消这一完整卸载计划 [y/N]：".to_owned(),
+        Message::UninstallCancelled => "已取消；未删除任何内容".to_owned(),
+        Message::UninstallUnavailable => "完整卸载需要交互式控制终端；未删除任何内容".to_owned(),
+        Message::UninstallSuccess => "完整卸载已完成".to_owned(),
+        Message::UninstallKeptConfig(path) => {
+            format!("已保留配置：{}", path.display())
+        }
         Message::FlagRequiresValue(flag) => format!("{flag} 需要一个值"),
         Message::FlagProvidedTwice(flag) => format!("{flag} 被重复提供"),
         Message::UnknownFixOption(option) => format!("未知 fix 选项“{option}”"),
@@ -1229,6 +1684,17 @@ fn chinese_detail(message: &str) -> String {
         "tmux capture-pane returned a non-zero status" => {
             "tmux capture-pane 返回了非零状态".to_owned()
         }
+        "cannot locate configuration: set XDG_CONFIG_HOME or HOME" => {
+            "无法定位配置；请设置 XDG_CONFIG_HOME 或 HOME".to_owned()
+        }
+        "receipt is not valid UTF-8" => "收据不是有效的 UTF-8".to_owned(),
+        "modify_path must be false for the supported bootstrap channel" => {
+            "受支持的引导安装渠道要求 modify_path 为 false".to_owned()
+        }
+        "version is not a stable SemVer value" => "version 不是稳定的 SemVer 值".to_owned(),
+        "install_layout is not a supported pinned layout" => {
+            "install_layout 不是受支持的固定布局".to_owned()
+        }
         other if other.starts_with("unknown config key '") => {
             other.replacen("unknown config key", "未知配置键", 1)
         }
@@ -1271,6 +1737,27 @@ fn chinese_detail(message: &str) -> String {
                 "fxxkai supports macOS and Linux",
                 "fxxkai 支持 macOS 和 Linux",
             ),
+        other if other.starts_with("invalid JSON at byte ") => other
+            .replacen("invalid JSON at byte ", "JSON 在以下字节位置无效：", 1)
+            .replace(
+                "unexpected data after the top-level value",
+                "顶层值后存在意外数据",
+            )
+            .replace("duplicate object key", "对象键重复")
+            .replace("unexpected end of input", "输入意外结束"),
+        other if other.ends_with(" fields do not match the pinned schema") => other.replace(
+            " fields do not match the pinned schema",
+            " 的字段与固定架构不匹配",
+        ),
+        other if other.ends_with(" does not match the pinned receipt") => {
+            other.replace(" does not match the pinned receipt", " 与固定收据不匹配")
+        }
+        other if other.ends_with(" must be empty") => other.replace(" must be empty", " 必须为空"),
+        other if other.ends_with(" does not match the supported release channel") => other.replace(
+            " does not match the supported release channel",
+            " 与受支持的发布渠道不匹配",
+        ),
+        other if other.starts_with("missing ") => other.replacen("missing ", "缺少字段 ", 1),
         other if other.starts_with("cannot determine current directory:") => other.replacen(
             "cannot determine current directory:",
             "无法确定当前目录：",
@@ -1455,6 +1942,13 @@ mod tests {
                     context: translator.context(),
                 })
                 .is_empty());
+            assert!(!translator
+                .message(Message::AdaptiveDiscoveryTimedOut)
+                .is_empty());
+            assert!(!translator.message(Message::AdaptiveAiFallback).is_empty());
+            assert!(!translator
+                .message(Message::DoctorCacheInvalid("~/cache"))
+                .is_empty());
         }
     }
 
@@ -1487,5 +1981,44 @@ mod tests {
 
         assert!(warning.contains("无法启动 tmux"));
         assert!(!warning.contains("cannot start tmux"));
+    }
+
+    #[test]
+    fn chinese_uninstall_errors_are_structured_and_do_not_leak_english_contract_text() {
+        use crate::shell::ShellInstallError;
+        use crate::uninstall::UninstallError;
+        use std::path::PathBuf;
+
+        let translator = Translator::for_language(Language::ZhCn);
+        let unknown = translator.uninstall_error(&UninstallError::UnknownEntry(PathBuf::from(
+            "/tmp/fxxkai/unknown",
+        )));
+        assert!(unknown.contains("不是已知的 fxxkai 自有条目"));
+        assert!(!unknown.contains("not a known"));
+
+        let marker = translator.uninstall_error(&UninstallError::InvalidCacheMarker(
+            PathBuf::from("/tmp/fxxkai/cache-owner"),
+        ));
+        assert!(marker.contains("能力缓存所有权标记"));
+        assert!(!marker.contains("does not contain"));
+
+        let receipt = translator.uninstall_error(&UninstallError::Receipt {
+            path: PathBuf::from("/tmp/fxxkai-receipt.json"),
+            detail: "modify_path must be false for the supported bootstrap channel".to_owned(),
+        });
+        assert!(receipt.contains("受支持的引导安装渠道要求"));
+        assert!(!receipt.contains("must be false"));
+
+        let apply = translator.uninstall_error(&UninstallError::Apply {
+            primary: Box::new(UninstallError::HomebrewFailed),
+            rollback: vec![UninstallError::Shell(ShellInstallError::SnapshotChanged(
+                PathBuf::from("/tmp/.zshrc"),
+            ))],
+        });
+        assert!(apply.contains("回滚也失败"));
+        assert!(apply.contains("执行失败"));
+        assert!(apply.contains("Shell 预检失败"));
+        assert!(!apply.contains("uninstall failed"));
+        assert!(!apply.contains("shell preflight failed"));
     }
 }

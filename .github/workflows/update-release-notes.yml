@@ -1,0 +1,60 @@
+name: Update verified release notes
+
+on:
+  workflow_call:
+    inputs:
+      plan:
+        description: The immutable JSON release plan produced by dist
+        required: true
+        type: string
+
+jobs:
+  update-release-notes:
+    name: Publish verified install instructions before package managers
+    runs-on: ubuntu-22.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PLAN: ${{ inputs.plan }}
+    steps:
+      - name: Extract the planned changelog
+        shell: bash
+        run: |
+          set -euo pipefail
+          notes_file="$RUNNER_TEMP/fxxkai-release-notes.md"
+          error_file="$RUNNER_TEMP/fxxkai-release-notes.error"
+          tag="$(
+            printf '%s' "$PLAN" |
+              jq -er '.announcement_tag | select(type == "string" and length > 0)'
+          )"
+          if [[ "$tag" != "$GITHUB_REF_NAME" ]]; then
+            echo "dist plan tag does not match the triggering Git ref" >&2
+            exit 1
+          fi
+          printf '%s' "$PLAN" |
+            jq -er '.announcement_changelog | select(type == "string" and length > 0)' \
+              > "$notes_file"
+          grep -F 'fxxkai-bootstrap.sh' "$notes_file" >/dev/null
+          if grep -F 'fxxkai-installer.sh | sh' "$notes_file" >/dev/null; then
+            echo "refusing to publish the unverified stock installer command" >&2
+            exit 1
+          fi
+
+          # dist creates the Release in parallel with custom host jobs. Wait
+          # for that exact tag, then make this body a Homebrew prerequisite.
+          attempt=1
+          while [[ "$attempt" -le 60 ]]; do
+            if gh release edit "$tag" \
+              --repo "$GITHUB_REPOSITORY" \
+              --notes-file "$notes_file" \
+              2> "$error_file"
+            then
+              exit 0
+            fi
+            if [[ "$attempt" -eq 60 ]]; then
+              cat "$error_file" >&2
+              echo "timed out waiting for dist to create release $tag" >&2
+              exit 1
+            fi
+            sleep 5
+            attempt=$((attempt + 1))
+          done

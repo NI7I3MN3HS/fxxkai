@@ -11,16 +11,44 @@ pub const LOCAL_WINNER_MARGIN: i64 = 50;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CandidateSource {
-    LocalRule(String),
+    Local(LocalSource),
     Ai(String),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LocalSource {
+    BundledRule(String),
+    Adaptive {
+        provider: String,
+        operator: String,
+        executable: String,
+    },
+}
+
+impl LocalSource {
+    pub fn identifier(&self) -> &str {
+        match self {
+            Self::BundledRule(rule) => rule,
+            Self::Adaptive { operator, .. } => operator,
+        }
+    }
 }
 
 impl CandidateSource {
     pub fn label(&self) -> String {
         match self {
-            Self::LocalRule(rule) => format!("local rule: {rule}"),
+            Self::Local(LocalSource::BundledRule(rule)) => format!("local rule: {rule}"),
+            Self::Local(LocalSource::Adaptive {
+                provider,
+                operator,
+                executable,
+            }) => format!("adaptive: {operator} ({provider}, {executable})"),
             Self::Ai(provider) => format!("AI: {provider}"),
         }
+    }
+
+    pub fn is_local(&self) -> bool {
+        matches!(self, Self::Local(_))
     }
 
     pub fn is_ai(&self) -> bool {
@@ -169,9 +197,7 @@ fn compare_candidates(left: &CommandCandidate, right: &CommandCandidate) -> Orde
 
 pub fn qualified_local_candidate(candidates: &[CommandCandidate]) -> Option<&CommandCandidate> {
     let top = candidates.first()?;
-    if !matches!(top.source, CandidateSource::LocalRule(_))
-        || top.confidence < LOCAL_CONFIDENCE_THRESHOLD
-    {
+    if !top.source.is_local() || top.confidence < LOCAL_CONFIDENCE_THRESHOLD {
         return None;
     }
     if let Some(second) = candidates.get(1) {
@@ -190,7 +216,7 @@ mod tests {
         CommandCandidate::new(
             command.to_owned(),
             "test explanation".to_owned(),
-            CandidateSource::LocalRule("test".to_owned()),
+            CandidateSource::Local(LocalSource::BundledRule("test".to_owned())),
             confidence,
             priority,
             0,
@@ -246,6 +272,25 @@ mod tests {
         assert_eq!(
             qualified_local_candidate(&clear).map(|candidate| candidate.command.as_str()),
             Some("echo one")
+        );
+
+        let adaptive = CommandCandidate::new(
+            "echo adaptive".to_owned(),
+            "adaptive explanation".to_owned(),
+            CandidateSource::Local(LocalSource::Adaptive {
+                provider: "usage".to_owned(),
+                operator: "subcommand-typo".to_owned(),
+                executable: "example".to_owned(),
+            }),
+            950,
+            10,
+            0,
+            RiskLevel::Normal,
+        )
+        .unwrap();
+        assert_eq!(
+            qualified_local_candidate(&[adaptive]).map(|candidate| candidate.command.as_str()),
+            Some("echo adaptive")
         );
     }
 }

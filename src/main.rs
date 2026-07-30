@@ -4,21 +4,22 @@ use std::env;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    let translator = match cli::translator_for_process() {
+    let fallback = cli::best_effort_translator_for_process();
+    let mut arguments = Vec::new();
+    for argument in env::args_os().skip(1) {
+        let Some(argument) = argument.to_str() else {
+            eprintln!("fxxkai: {}", fallback.message(Message::ArgumentsUtf8));
+            return ExitCode::from(2);
+        };
+        arguments.push(argument.to_owned());
+    }
+    let translator = match cli::translator_for_arguments(&arguments) {
         Ok(translator) => translator,
         Err(error) => {
             eprintln!("fxxkai: {error}");
             return exit_code(error.exit_code());
         }
     };
-    let mut arguments = Vec::new();
-    for argument in env::args_os().skip(1) {
-        let Some(argument) = argument.to_str() else {
-            eprintln!("fxxkai: {}", translator.message(Message::ArgumentsUtf8));
-            return ExitCode::from(2);
-        };
-        arguments.push(argument.to_owned());
-    }
     match cli::run_with_translator(arguments, translator) {
         Ok(CliOutcome::Complete) => ExitCode::SUCCESS,
         Ok(CliOutcome::Exit(code)) => exit_code(code),

@@ -1,4 +1,7 @@
+use crate::adaptive::AdaptiveSettings;
 use crate::ai::OpenAiCompatibleProvider;
+use crate::cache;
+use crate::completion;
 use crate::config::{self, Config, ConfigError, StructuredOutputMode};
 use crate::context::{CommandContext, InvocationMode, ShellKind};
 use crate::i18n::{
@@ -7,7 +10,10 @@ use crate::i18n::{
 use crate::output::{self, OutputRequest, OutputWarning};
 use crate::protocol::AuthorizedAction;
 use crate::shell::{self, ChangeKind, IntegrationState, ShellEnvironment};
-use crate::ui::TerminalUi;
+use crate::ui::{TerminalUi, UiError};
+use crate::uninstall::{
+    SystemProcessRunner, UninstallAction, UninstallEnvironment, UninstallOptions, UninstallPlan,
+};
 use crate::workflow::{Workflow, WorkflowError};
 use std::fmt;
 use std::fs::OpenOptions;
@@ -65,8 +71,23 @@ pub fn translator_for_process() -> Result<Translator, CliError> {
         .map_err(|error| CliError::operational(fallback.config_error(&error)))
 }
 
+pub fn best_effort_translator_for_process() -> Translator {
+    let environment = config::dedicated_environment();
+    config::load_language_context()
+        .map(Translator::new)
+        .unwrap_or_else(|_| Translator::for_language(best_effort_language(&environment)))
+}
+
+pub fn translator_for_arguments(arguments: &[String]) -> Result<Translator, CliError> {
+    if arguments.first().map(String::as_str) == Some("uninstall") {
+        Ok(best_effort_translator_for_process())
+    } else {
+        translator_for_process()
+    }
+}
+
 pub fn run(arguments: Vec<String>) -> Result<CliOutcome, CliError> {
-    let translator = translator_for_process()?;
+    let translator = translator_for_arguments(&arguments)?;
     run_with_translator(arguments, translator)
 }
 
@@ -81,6 +102,7 @@ pub fn run_with_translator(
     match command {
         "init" => run_init(&arguments[1..], translator),
         "shell" => run_shell(&arguments[1..], translator),
+        "uninstall" => run_uninstall(&arguments[1..], translator),
         "config" => run_config(&arguments[1..], translator),
         "doctor" => run_doctor(&arguments[1..], translator),
         "fix" => run_fix(&arguments[1..], translator),
@@ -104,6 +126,103 @@ pub fn run_with_translator(
             translator.message(Message::UnknownCommand(other)),
         )),
     }
+}
+
+fn run_uninstall(arguments: &[String], translator: Translator) -> Result<CliOutcome, CliError> {
+    let keep_config = match arguments {
+        [] => false,
+        [flag] if flag == "--keep-config" => true,
+        _ => {
+            return Err(CliError::usage(
+                translator.message(Message::Usage("fxxkai uninstall [--keep-config]")),
+            ))
+        }
+    };
+    let environment = UninstallEnvironment::current()
+        .map_err(|error| CliError::operational(translator.uninstall_error(&error)))?;
+    let runner = SystemProcessRunner;
+    let plan = UninstallPlan::build(UninstallOptions { keep_config }, &environment, &runner)
+        .map_err(|error| CliError::operational(translator.uninstall_error(&error)))?;
+
+    eprintln!("{}", translator.message(Message::UninstallPreviewHeading));
+    for action in plan.actions() {
+        let message = match &action {
+            UninstallAction::ShellAlreadyAbsent { shell, path } => Message::UninstallShellAbsent {
+                shell: shell.as_str(),
+                path,
+            },
+            UninstallAction::RemoveShellIntegration {
+                shell,
+                path,
+                backup,
+            } => Message::UninstallShellRemove {
+                shell: shell.as_str(),
+                path,
+                backup,
+            },
+            UninstallAction::RemoveConfig(path) => Message::UninstallConfigRemove(path),
+            UninstallAction::KeepConfig(path) => Message::UninstallConfigKeep(path),
+            UninstallAction::ConfigAlreadyAbsent(path) => Message::UninstallConfigAbsent(path),
+            UninstallAction::RemoveCapabilityCache(path) => Message::UninstallCacheRemove(path),
+            UninstallAction::CapabilityCacheAlreadyAbsent(path) => {
+                Message::UninstallCacheAbsent(path)
+            }
+            UninstallAction::RemoveReceipt(path) => Message::UninstallReceiptRemove(path),
+            UninstallAction::RemoveAppDirectory(path) => Message::UninstallAppDirectoryRemove(path),
+            UninstallAction::RemoveExecutable(path) => Message::UninstallExecutableRemove(path),
+            UninstallAction::RunHomebrew {
+                program,
+                executable,
+                ..
+            } => Message::UninstallHomebrewRemove {
+                program,
+                executable,
+            },
+        };
+        eprintln!("{}", translator.message(message));
+    }
+
+    let mut ui = TerminalUi::new(translator);
+    let confirmed = match ui.confirm_management(&translator.message(Message::ConfirmUninstall)) {
+        Ok(confirmed) => confirmed,
+        Err(UiError::Unavailable) => {
+            eprintln!(
+                "fxxkai: {}",
+                translator.message(Message::UninstallUnavailable)
+            );
+            return Ok(CliOutcome::Exit(130));
+        }
+        Err(error) => {
+            return Err(CliError::operational(translator.ui_error(&error)));
+        }
+    };
+    if !confirmed {
+        eprintln!(
+            "fxxkai: {}",
+            translator.message(Message::UninstallCancelled)
+        );
+        return Ok(CliOutcome::Exit(130));
+    }
+
+    let report = plan
+        .apply(&runner)
+        .map_err(|error| CliError::operational(translator.uninstall_error(&error)))?;
+    println!("{}", translator.message(Message::UninstallSuccess));
+    for backup in &report.backups {
+        println!("{}", translator.message(Message::Backup(backup)));
+    }
+    if report.kept_config {
+        if let Some(path) = plan.actions().into_iter().find_map(|action| match action {
+            UninstallAction::KeepConfig(path) => Some(path),
+            _ => None,
+        }) {
+            println!(
+                "{}",
+                translator.message(Message::UninstallKeptConfig(&path))
+            );
+        }
+    }
+    Ok(CliOutcome::Complete)
 }
 
 fn run_init(arguments: &[String], translator: Translator) -> Result<CliOutcome, CliError> {
@@ -270,6 +389,12 @@ fn set_config_value(
         "ai_enabled" => {
             config.ai_enabled = parse_bool(value, "ai_enabled", translator)?;
         }
+        "adaptive_enabled" => {
+            config.adaptive_enabled = parse_bool(value, "adaptive_enabled", translator)?;
+        }
+        "adaptive_completions" => {
+            config.adaptive_completions = parse_bool(value, "adaptive_completions", translator)?;
+        }
         "tmux_capture" => {
             config.tmux_capture = parse_bool(value, "tmux_capture", translator)?;
         }
@@ -394,6 +519,61 @@ fn run_doctor(arguments: &[String], translator: Translator) -> Result<CliOutcome
             } else {
                 println!("{}", translator.message(Message::DoctorApiKeyMissing));
             }
+            println!(
+                "{}",
+                translator.message(Message::DoctorAdaptive {
+                    enabled: config.adaptive_enabled,
+                    source: config.adaptive_enabled_source.as_str(),
+                    completions: config.adaptive_completions,
+                    completions_source: config.adaptive_completions_source.as_str(),
+                })
+            );
+            println!("{}", translator.message(Message::DoctorUsageProvider));
+            println!("{}", translator.message(Message::DoctorHelpProvider));
+            println!(
+                "{}",
+                translator.message(Message::DoctorFishProvider(
+                    completion::find_program("fish").is_some()
+                ))
+            );
+            match cache::cache_root() {
+                Ok(root) => {
+                    let redacted = cache::redacted_root(&root);
+                    match cache::diagnose(&root) {
+                        Ok(diagnostics) if diagnostics.exists => {
+                            println!(
+                                "{}",
+                                translator.message(Message::DoctorCacheOk {
+                                    path: &redacted,
+                                    valid: diagnostics.valid_manifests,
+                                    invalid: diagnostics.invalid_manifests,
+                                    temporary: diagnostics.temporary_entries,
+                                })
+                            );
+                        }
+                        Ok(_) => {
+                            println!(
+                                "{}",
+                                translator.message(Message::DoctorCacheAbsent(&redacted))
+                            );
+                        }
+                        Err(_) => {
+                            healthy = false;
+                            println!(
+                                "{}",
+                                translator.message(Message::DoctorCacheInvalid(&redacted))
+                            );
+                        }
+                    }
+                }
+                Err(_) => {
+                    healthy = false;
+                    println!(
+                        "{}",
+                        translator.message(Message::DoctorCacheInvalid("$XDG_CACHE_HOME/HOME"))
+                    );
+                }
+            }
             if config.tmux_capture {
                 if output::command_on_path("tmux") {
                     println!("{}", translator.message(Message::DoctorTmuxAvailable));
@@ -478,9 +658,15 @@ fn run_workflow(
     context: CommandContext,
     translator: Translator,
 ) -> Result<CliOutcome, CliError> {
+    let adaptive_settings = AdaptiveSettings {
+        enabled: config.adaptive_enabled,
+        completions: config.adaptive_completions,
+    };
     let provider = OpenAiCompatibleProvider::with_language(config, translator.language());
     let mut ui = TerminalUi::new(translator);
-    match Workflow::with_translator(&provider, &mut ui, translator).run(&context) {
+    match Workflow::with_translator_and_adaptive(&provider, &mut ui, translator, adaptive_settings)
+        .run(&context)
+    {
         Ok(action) => Ok(CliOutcome::Action(action)),
         Err(WorkflowError::Cancelled) => Err(CliError {
             message: translator.workflow_error(&WorkflowError::Cancelled),
@@ -840,5 +1026,33 @@ mod tests {
         assert!(result.is_err());
         let mut config = Config::defaults(PathBuf::from("/tmp/config"));
         assert!(set_config_value(&mut config, "api_key", "secret", Translator::english()).is_err());
+    }
+
+    #[test]
+    fn adaptive_config_values_are_settable_and_strict_booleans() {
+        let mut config = Config::defaults(PathBuf::from("/tmp/config.toml"));
+        set_config_value(
+            &mut config,
+            "adaptive_enabled",
+            "false",
+            Translator::english(),
+        )
+        .unwrap();
+        set_config_value(
+            &mut config,
+            "adaptive_completions",
+            "false",
+            Translator::english(),
+        )
+        .unwrap();
+        assert!(!config.adaptive_enabled);
+        assert!(!config.adaptive_completions);
+        assert!(set_config_value(
+            &mut config,
+            "adaptive_enabled",
+            "yes",
+            Translator::english(),
+        )
+        .is_err());
     }
 }
