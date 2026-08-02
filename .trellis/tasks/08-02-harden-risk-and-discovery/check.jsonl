@@ -1,0 +1,4 @@
+{"_example": "Fill with {\"file\": \"<path>\", \"reason\": \"<why>\"}. Put spec/research files only — no code paths. Run `python3 .trellis/scripts/get_context.py --mode packages` to list available specs. Delete this line once real entries are added."}
+{"file": ".trellis/spec/backend/index.md", "reason": "Verify the backend quality checklist and full cross-boundary trace."}
+{"file": ".trellis/spec/backend/cli-command-assistant.md", "reason": "Verify monotonic risk behavior, context compatibility, and the complete test gate."}
+{"file": ".trellis/tasks/08-02-harden-risk-and-discovery/research/pr1-pr4-analysis.md", "reason": "Check the implementation against audited PR reuse decisions and identified gaps."}

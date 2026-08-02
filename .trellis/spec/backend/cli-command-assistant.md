@@ -76,6 +76,10 @@ CommandContext {
 
 No arguments to `fuck` select fix mode. One or more arguments select AI
 generation mode; the complete ordered argument sequence is the intent.
+Fix mode retains the sorted, bounded full executable inventory used by local
+rules and adaptive correction. Generate mode leaves `available_executables`
+empty and checks only the ordered supported package-manager names in the first
+128 `PATH` directories; the AI projection therefore remains unchanged.
 
 ### Candidate and policy
 
@@ -89,6 +93,12 @@ of the source hint and the local classifier; model output cannot lower it.
 
 A local candidate qualifies only when the unique top result clears the
 confidence threshold and winner margin in `src/candidate.rs`.
+
+Risk classification resolves leading assignments and the shared conservative
+`command`/`env`/`sudo`/`doas` wrapper grammar before normalizing basenames only
+at wrapper and executable positions. Redirection targets and ordinary arguments
+never become executable positions. Ambiguous wrapper resolution fails closed,
+and remote-download pipelines use the same resolved segment metadata.
 
 Every required confirmation is an explicit confirm/cancel interaction whose
 default is cancel. High-risk AI candidates receive two separate interactions,
@@ -264,6 +274,11 @@ development endpoints.
 | Model refuses, truncates, or violates the schema | Fail closed; never parse prose as a command |
 | Command contains a control character or exceeds bounds | Reject before policy or stdout |
 | Risk syntax is unknown or cannot be tokenized | Classify high risk |
+| A path-qualified wrapper or executable is resolved | Normalize only that execution position; retain the original word for `/dev/*` evidence |
+| Leading redirection syntax precedes an executable | Exclude its attached unquoted I/O number and target, then resolve the real executable; never reinterpret the target itself |
+| Wrapper syntax cannot be resolved conservatively | Classify high risk without widening the adaptive parser's accepted grammar |
+| A formerly high remote pipeline reaches an interpreter after `&&` or `||` | Preserve a fail-closed high result without labeling it as a direct remote pipe |
+| Generate mode collects command context | Keep the full executable inventory empty and perform only bounded targeted package-manager checks |
 | A required confirmation has no controlling TTY | Fail closed |
 | User cancels, enters an empty answer, or declines any confirmation | Return no action |
 | Output provider is unavailable | Continue without output; never replay |
@@ -306,6 +321,10 @@ development endpoints.
   behind; the operator must instead move both spans or decline the edit.
 - Bad: `curl ... | sh`, `sudo`, deletion, overwrite, package mutation, dynamic
   evaluation, or unclassified syntax is treated as high risk.
+- Good: `env /bin/rm -rf build` resolves `rm` through the shared wrapper grammar
+  and remains high risk; `printf '%s' /bin/rm` keeps `/bin/rm` as an argument.
+- Bad: `/dev/sda` loses `DirectDeviceAccess` after basename normalization, or
+  `0<input /bin/rm -rf build` treats `0` as the executable and misses `rm`.
 - Bad: install targets `~/.zshrc` through a symlink; no file is replaced.
 
 ## 6. Tests Required
@@ -337,6 +356,10 @@ Assertion points:
   Usage rejection, completion-only ephemeral manifests, all eight operators,
   value-pair-preserving option placement, anchored emitted recommendations,
   ambiguity, risk raising, and combined ranking.
+- `src/risk.rs`: bare and path-qualified executable parity, shared wrapper and
+  assignment resolution, ordinary/redirection path negative cases, attached
+  unquoted I/O descriptors, retained raw `/dev/*` evidence, and monotonic
+  remote-pipeline classifications across control operators.
 - `src/probe.rs`: null stdin, stripped credentials, output caps, direct-child
   and descendant-held-pipe deadlines, and whole-process-group termination.
 - `src/cache.rs`: fingerprint invalidation, strict decoding, private ownership,

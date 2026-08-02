@@ -37,6 +37,18 @@ pub struct ResolvedExecutable {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ResolvedExecutionPrefix {
+    pub(crate) wrappers: Vec<ResolvedPrefixWrapper>,
+    pub(crate) executable_index: usize,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ResolvedPrefixWrapper {
+    pub(crate) kind: WrapperKind,
+    pub(crate) token_range: Range<usize>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ParsedInvocation<'a> {
     pub raw: &'a str,
     pub executable: ResolvedExecutable,
@@ -289,62 +301,99 @@ fn lex(raw: &str) -> Result<Vec<TokenSpan<'_>>, ParseError> {
 }
 
 fn resolve_wrappers(tokens: &[TokenSpan<'_>]) -> Result<(Vec<Wrapper>, usize), ParseError> {
+    let words = tokens
+        .iter()
+        .map(|token| token.value.as_str())
+        .collect::<Vec<_>>();
+    let resolved = resolve_execution_prefix(&words, false, false)?;
+    let wrappers = resolved
+        .wrappers
+        .into_iter()
+        .map(|wrapper| Wrapper {
+            kind: wrapper.kind,
+            signature: tokens[wrapper.token_range.clone()]
+                .iter()
+                .map(|token| token.value.clone())
+                .collect(),
+            token_range: wrapper.token_range,
+        })
+        .collect();
+    Ok((wrappers, resolved.executable_index))
+}
+
+pub(crate) fn resolve_risk_execution_prefix(
+    words: &[&str],
+) -> Result<ResolvedExecutionPrefix, ParseError> {
+    resolve_execution_prefix(words, true, true)
+}
+
+fn resolve_execution_prefix(
+    words: &[&str],
+    allow_leading_assignments: bool,
+    normalize_wrapper_paths: bool,
+) -> Result<ResolvedExecutionPrefix, ParseError> {
     let mut wrappers = Vec::new();
     let mut index = 0;
+    if allow_leading_assignments {
+        while words.get(index).is_some_and(|word| is_assignment(word)) {
+            index += 1;
+        }
+    }
     loop {
-        let token = tokens.get(index).ok_or(ParseError::MissingExecutable)?;
+        let word = *words.get(index).ok_or(ParseError::MissingExecutable)?;
         let start = index;
-        let kind = match token.value.as_str() {
+        let wrapper_name = if normalize_wrapper_paths {
+            executable_basename(word)
+        } else {
+            word
+        };
+        let kind = match wrapper_name {
             "command" => {
                 index += 1;
-                if tokens.get(index).map(|token| token.value.as_str()) == Some("--") {
+                if words.get(index).copied() == Some("--") {
                     index += 1;
-                } else if tokens
-                    .get(index)
-                    .is_some_and(|token| token.value.starts_with('-'))
-                {
+                } else if words.get(index).is_some_and(|word| word.starts_with('-')) {
                     return Err(ParseError::UnknownWrapperSyntax);
                 }
                 WrapperKind::Command
             }
             "env" => {
                 index += 1;
-                parse_env_prefix(tokens, &mut index)?;
+                parse_env_prefix(words, &mut index)?;
                 WrapperKind::Env
             }
             "sudo" => {
                 index += 1;
-                parse_privilege_prefix(tokens, &mut index, WrapperKind::Sudo)?;
+                parse_privilege_prefix(words, &mut index, WrapperKind::Sudo)?;
                 WrapperKind::Sudo
             }
             "doas" => {
                 index += 1;
-                parse_privilege_prefix(tokens, &mut index, WrapperKind::Doas)?;
+                parse_privilege_prefix(words, &mut index, WrapperKind::Doas)?;
                 WrapperKind::Doas
             }
             _ => break,
         };
-        if index >= tokens.len() {
+        if index >= words.len() {
             return Err(ParseError::MissingExecutable);
         }
-        wrappers.push(Wrapper {
+        wrappers.push(ResolvedPrefixWrapper {
             kind,
             token_range: start..index,
-            signature: tokens[start..index]
-                .iter()
-                .map(|token| token.value.clone())
-                .collect(),
         });
     }
-    if is_assignment(&tokens[index].value) {
+    if is_assignment(words[index]) {
         return Err(ParseError::UnknownWrapperSyntax);
     }
-    Ok((wrappers, index))
+    Ok(ResolvedExecutionPrefix {
+        wrappers,
+        executable_index: index,
+    })
 }
 
-fn parse_env_prefix(tokens: &[TokenSpan<'_>], index: &mut usize) -> Result<(), ParseError> {
-    while let Some(token) = tokens.get(*index) {
-        match token.value.as_str() {
+fn parse_env_prefix(words: &[&str], index: &mut usize) -> Result<(), ParseError> {
+    while let Some(word) = words.get(*index).copied() {
+        match word {
             "--" => {
                 *index += 1;
                 return Ok(());
@@ -352,8 +401,8 @@ fn parse_env_prefix(tokens: &[TokenSpan<'_>], index: &mut usize) -> Result<(), P
             "-i" | "--ignore-environment" => *index += 1,
             "-u" | "--unset" => {
                 *index += 1;
-                let variable = tokens.get(*index).ok_or(ParseError::UnknownWrapperSyntax)?;
-                if !is_variable_name(&variable.value) {
+                let variable = words.get(*index).ok_or(ParseError::UnknownWrapperSyntax)?;
+                if !is_variable_name(variable) {
                     return Err(ParseError::UnknownWrapperSyntax);
                 }
                 *index += 1;
@@ -373,7 +422,7 @@ fn parse_env_prefix(tokens: &[TokenSpan<'_>], index: &mut usize) -> Result<(), P
 }
 
 fn parse_privilege_prefix(
-    tokens: &[TokenSpan<'_>],
+    words: &[&str],
     index: &mut usize,
     kind: WrapperKind,
 ) -> Result<(), ParseError> {
@@ -403,24 +452,24 @@ fn parse_privilege_prefix(
         WrapperKind::Doas => &["-L", "-n", "-s"],
         _ => &[],
     };
-    while let Some(token) = tokens.get(*index) {
-        if token.value == "--" {
+    while let Some(word) = words.get(*index).copied() {
+        if word == "--" {
             *index += 1;
             return Ok(());
         }
-        if value_options.contains(&token.value.as_str()) {
+        if value_options.contains(&word) {
             *index += 1;
-            if tokens.get(*index).is_none() {
+            if words.get(*index).is_none() {
                 return Err(ParseError::UnknownWrapperSyntax);
             }
             *index += 1;
             continue;
         }
-        if flag_options.contains(&token.value.as_str()) {
+        if flag_options.contains(&word) {
             *index += 1;
             continue;
         }
-        if token.value.starts_with('-') {
+        if word.starts_with('-') {
             return Err(ParseError::UnknownWrapperSyntax);
         }
         return Ok(());
@@ -441,6 +490,10 @@ fn is_variable_name(value: &str) -> bool {
         .next()
         .is_some_and(|character| character == '_' || character.is_ascii_alphabetic())
         && characters.all(|character| character == '_' || character.is_ascii_alphanumeric())
+}
+
+pub(crate) fn executable_basename(value: &str) -> &str {
+    value.rsplit('/').next().unwrap_or(value)
 }
 
 pub fn shell_quote(value: &str) -> String {
@@ -507,6 +560,47 @@ mod tests {
         );
         assert!(ParsedInvocation::parse("sudo -xyz git status").is_err());
         assert!(ParsedInvocation::parse("FOO=bar git status").is_err());
+    }
+
+    #[test]
+    fn risk_prefix_resolution_does_not_expand_the_adaptive_parser() {
+        let words = [
+            "MODE=test",
+            "/usr/bin/command",
+            "--",
+            "/usr/bin/env",
+            "-u",
+            "OLD_MODE",
+            "LANG=C",
+            "/usr/bin/sudo",
+            "-n",
+            "-u",
+            "root",
+            "--",
+            "/bin/rm",
+            "-rf",
+            "./build",
+        ];
+        let resolved = resolve_risk_execution_prefix(&words).unwrap();
+        assert_eq!(resolved.executable_index, 12);
+        assert_eq!(
+            resolved
+                .wrappers
+                .iter()
+                .map(|wrapper| (wrapper.kind, wrapper.token_range.start))
+                .collect::<Vec<_>>(),
+            vec![
+                (WrapperKind::Command, 1),
+                (WrapperKind::Env, 3),
+                (WrapperKind::Sudo, 7),
+            ]
+        );
+
+        assert!(ParsedInvocation::parse(&words.join(" ")).is_err());
+        assert!(matches!(
+            resolve_risk_execution_prefix(&["/usr/bin/sudo", "--unknown", "/bin/rm"]),
+            Err(ParseError::UnknownWrapperSyntax)
+        ));
     }
 
     #[test]

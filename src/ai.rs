@@ -774,6 +774,25 @@ mod tests {
     }
 
     #[test]
+    fn generate_request_does_not_depend_on_the_full_executable_inventory() {
+        let config = Config::defaults(PathBuf::from("/tmp/config"));
+        let mut populated = context(ShellKind::Bash);
+        populated.available_executables = vec![
+            "apt".to_owned(),
+            "custom-tool".to_owned(),
+            "git".to_owned(),
+            "ls".to_owned(),
+        ];
+        let mut empty = populated.clone();
+        empty.available_executables.clear();
+
+        assert_eq!(
+            build_request(&config, &populated, true, Language::En),
+            build_request(&config, &empty, true, Language::En)
+        );
+    }
+
+    #[test]
     fn request_uses_selected_explanation_language_without_changing_schema() {
         let config = Config::defaults(PathBuf::from("/tmp/config"));
         let request = build_request(&config, &context(ShellKind::Bash), false, Language::ZhCn);
