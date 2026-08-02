@@ -68,3 +68,24 @@ Implemented deterministic per-CLI capability discovery, bounded Usage/help/Fish 
 ### Status
 
 [OK] **Completed**
+
+
+## Session 4: Harden risk classification and mode-aware discovery
+
+**Date**: 2026-08-02
+**Task**: Harden risk classification and mode-aware discovery
+**Branch**: `main`
+
+### Summary
+
+Ported and strengthened PR #1 executable-position risk handling with shared wrapper parsing, assignments, redirection and monotonicity guards; ported PR #4 mode-aware PATH discovery; added regressions, updated backend contracts, and passed the full Rust, shell, and install quality gates.
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `903352c` | (see git log) |
+
+### Status
+
+[OK] **Completed**
